@@ -114,6 +114,17 @@ int main(int argc, char *argv[]) {
         std::printf("ERROR: -jph_color_space takes RGB or YCC, not %s\n", v);
         return EXIT_FAILURE;
       }
+    } else if (std::strcmp(argv[i], "-order") == 0 && i + 1 < argc) {
+      const char *v            = argv[++i];
+      static const char *po[5] = {"LRCP", "RLCP", "RPCL", "PCRL", "CPRL"};
+      int32_t k                = -1;
+      for (int32_t j = 0; j < 5; ++j)
+        if (std::strcmp(v, po[j]) == 0) k = j;
+      if (k < 0) {
+        std::printf("ERROR: -order takes LRCP, RLCP, RPCL, PCRL or CPRL, not %s\n", v);
+        return EXIT_FAILURE;
+      }
+      opt.progression_order = opt1.progression_order = k;
     } else if (std::strcmp(argv[i], "-copy_input") == 0) {
       copy_input = true;
     } else if (std::strcmp(argv[i], "-partial") == 0 && i + 1 < argc) {

@@ -132,6 +132,9 @@ struct transcode_options {
   transcode_stats *stats                = nullptr;  // optional: receives the block statistics
   bool jph_output      = false;  // write a JPH file (ISO/IEC 15444-15) instead of the codestream alone
   unsigned num_threads = 0;      // code-block worker threads; 0 = all hardware threads, 1 = none
+  // Progression order of the output: -1 (default) that of the input's COD; 0..4 LRCP, RLCP, RPCL,
+  // PCRL, CPRL.
+  int32_t progression_order = -1;
 };
 
 // Transcodes the Part 1 codestream [in, in + in_len) into the HTJ2K codestream `out`.
@@ -176,8 +179,9 @@ struct transcode_to_part1_options {
   // RESTART 0x04, CAUSAL 0x08, ERTERM 0x10, SEGMARK 0x20).  -1 (default): those bits of the input's
   // code-block style, which an HT code-block uses only for CAUSAL and a Part 1 one of a mixed
   // codestream for all of them.
-  int32_t code_block_style = -1;
-  unsigned num_threads     = 0;  // code-block worker threads; 0 = all hardware threads, 1 = none
+  int32_t code_block_style  = -1;
+  unsigned num_threads      = 0;   // code-block worker threads; 0 = all hardware threads, 1 = none
+  int32_t progression_order = -1;  // as in transcode_options
 };
 
 OPENHTJ2K_EXPORT size_t transcode_htj2k_to_part1(const uint8_t *in, size_t in_len,

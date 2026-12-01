@@ -804,6 +804,9 @@ size_t transcode_impl(const uint8_t *in, size_t in_len, std::vector<uint8_t> &ou
   const bool input_padded         = to_part1 ? rev->input_padded : options.input_padded;
   const unsigned num_threads      = to_part1 ? rev->num_threads : options.num_threads;
   const int32_t p1_style          = to_part1 ? rev->code_block_style : -1;
+  const int32_t prog_order        = to_part1 ? rev->progression_order : fwd->progression_order;
+  if (prog_order < -1 || prog_order > 4)
+    open_htj2k::detail::fail("transcoder: the progression order must be LRCP, RLCP, RPCL, PCRL or CPRL.");
   transcode_stats stats;
   const bool keep_layers = (to_part1 ? rev->layers : options.layers) == transcode_layers::keep;
   // The layers are kept with the passes of the input, which refine codes and the others do not.
@@ -917,6 +920,7 @@ size_t transcode_impl(const uint8_t *in, size_t in_len, std::vector<uint8_t> &ou
   hout.COD->set_Cmodes(out_style(hout.COD->get_Cmodes()));
   for (auto &c : hout.COC) c->set_Cmodes(out_style(c->get_Cmodes()));
   if (!keep_layers) hout.COD->set_number_of_layers(1);
+  if (prog_order >= 0) hout.COD->set_progression_order(static_cast<uint8_t>(prog_order));
   if (to_part1) {
     // Rsiz without bit 14 (no CAP marker segment).  A CPF marker segment (ISO/IEC 15444-15) gives
     // the profile of the corresponding Part 1 codestream, its Rsiz plus one: Rsiz is restored from it
@@ -1110,6 +1114,7 @@ size_t transcode_impl(const uint8_t *in, size_t in_len, std::vector<uint8_t> &ou
         ov.COD = std::unique_ptr<COD_marker>(new COD_marker(*th->COD));
         ov.COD->set_Cmodes(out_style(ov.COD->get_Cmodes()));
         if (!keep_layers) ov.COD->set_number_of_layers(1);
+        if (prog_order >= 0) ov.COD->set_progression_order(static_cast<uint8_t>(prog_order));
         has_override = true;
       }
       for (const auto &c : th->COC) {
