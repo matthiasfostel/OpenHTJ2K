@@ -338,10 +338,28 @@ input leaves it out. A codestream with no tile-part at all is refused.
 
 The output was decoded in full with OpenJPEG 2.5.4 and compared with the Part 1
 decode: 43 conformance, generated and JP2 streams are pixel-identical. OpenJPEG's
-HT decoder does not support RGN, so the three RGN conformance streams it
-cannot read (p0_03, p0_06, p0_15) fail there, not in this library. OpenJPEG
+HT decoder does not support RGN, so the four RGN conformance streams it
+cannot read (p0_03, p0_06, p0_13, p0_15) fail there, not in this library
+(OpenJPEG 2.5.4: "We do not support ROI in decoding HT codeblocks"). OpenJPEG
 does not read the placeholder passes of `-layers keep` either (see
 [Layers](#layers)).
+
+`-order` was checked with OpenJPEG 2.5.4 by
+`tests/tools/transcoder_order_opj_check.py`, on the conformance streams and on
+nine streams of `open_htj2k_enc` (Part 1 with 3 to 12 layers, precincts, tiles,
+SOP/EPH and every code-block switch; HTJ2K), in both directions, both layer
+modes and the five orders:
+
+- Full and `-r 1` decodes: in all 670 cases that OpenJPEG reads, the output
+  decodes as the output without `-order` does. It reads neither in the other
+  115 (placeholder passes, or RGN in HT code-blocks).
+- Layer by layer (`opj_decompress -l n` for every n), on Part 1 outputs: an
+  HTJ2K input in each order, and a Part 1 input with layers taken to HTJ2K with
+  `-layers keep` in each order and back. All 330 cases decode, layer by layer,
+  as without `-order`; the 95 round trips also as the Part 1 input.
+- The `-layers keep` HTJ2K output that OpenJPEG does not read, taken back to
+  Part 1 in the input's order, is byte for byte the round trip without
+  `-order` (Rsiz aside), in all 95 cases.
 
 OpenJPEG 2.4 decodes the Part 1 output of every HTJ2K test input (the 40
 conformance streams and the round trips). A Part 1 conformance stream taken to
