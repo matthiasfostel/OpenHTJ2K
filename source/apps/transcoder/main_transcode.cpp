@@ -121,16 +121,21 @@ int main(int argc, char *argv[]) {
         return EXIT_FAILURE;
       }
     } else if (std::strcmp(argv[i], "-order") == 0 && i + 1 < argc) {
-      const char *v            = argv[++i];
-      static const char *po[5] = {"LRCP", "RLCP", "RPCL", "PCRL", "CPRL"};
-      int32_t k                = -1;
-      for (int32_t j = 0; j < 5; ++j)
-        if (std::strcmp(v, po[j]) == 0) k = j;
-      if (k < 0) {
+      using P = open_htj2k::transcode_progression;
+      static const struct {
+        const char *name;
+        P value;
+      } po[5] = {
+          {"LRCP", P::lrcp}, {"RLCP", P::rlcp}, {"RPCL", P::rpcl}, {"PCRL", P::pcrl}, {"CPRL", P::cprl}};
+      const char *v = argv[++i];
+      P k           = P::input;
+      for (const auto &e : po)
+        if (std::strcmp(v, e.name) == 0) k = e.value;
+      if (k == P::input) {
         std::printf("ERROR: -order takes LRCP, RLCP, RPCL, PCRL or CPRL, not %s\n", v);
         return EXIT_FAILURE;
       }
-      opt.progression_order = opt1.progression_order = k;
+      opt.progression = opt1.progression = k;
     } else if (std::strcmp(argv[i], "-drop_profile") == 0) {
       opt.drop_profile = opt1.drop_profile = true;
     } else if (std::strcmp(argv[i], "-copy_input") == 0) {
@@ -233,7 +238,7 @@ int main(int argc, char *argv[]) {
     std::printf("ERROR: cannot read the main header of %s: %s\n", in_name.c_str(), exc.what());
     return EXIT_FAILURE;
   }
-  if (opt.drop_profile && opt.progression_order < 0) {
+  if (opt.drop_profile && opt.progression == open_htj2k::transcode_progression::input) {
     std::printf("ERROR: -drop_profile goes with -order\n");
     return EXIT_FAILURE;
   }

@@ -362,7 +362,7 @@ opt.num_threads  = 0;                          // all hardware threads
 opt.partial_plane = open_htj2k::transcode_partial_plane::refine;
 opt.layers       = open_htj2k::transcode_layers::merge;  // keep: the input's layers
 opt.jph_output   = false;                      // true: a JPH file
-opt.progression_order = -1;                    // the input's; 0..4: LRCP, RLCP, RPCL, PCRL, CPRL
+opt.progression  = open_htj2k::transcode_progression::input;  // or lrcp, rlcp, rpcl, pcrl, cprl
 opt.drop_profile = false;                      // true: change the order of a profiled input anyway
 open_htj2k::transcode_stats stats;
 opt.stats        = &stats;

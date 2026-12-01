@@ -804,7 +804,7 @@ size_t transcode_impl(const uint8_t *in, size_t in_len, std::vector<uint8_t> &ou
   const bool input_padded         = to_part1 ? rev->input_padded : options.input_padded;
   const unsigned num_threads      = to_part1 ? rev->num_threads : options.num_threads;
   const int32_t p1_style          = to_part1 ? rev->code_block_style : -1;
-  const int32_t prog_order        = to_part1 ? rev->progression_order : fwd->progression_order;
+  const int32_t prog_order        = static_cast<int32_t>(to_part1 ? rev->progression : fwd->progression);
   const bool drop_profile         = to_part1 ? rev->drop_profile : fwd->drop_profile;
   if (prog_order < -1 || prog_order > 4)
     open_htj2k::detail::fail("transcoder: the progression order must be LRCP, RLCP, RPCL, PCRL or CPRL.");
