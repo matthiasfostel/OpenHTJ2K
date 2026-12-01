@@ -805,6 +805,7 @@ size_t transcode_impl(const uint8_t *in, size_t in_len, std::vector<uint8_t> &ou
   const unsigned num_threads      = to_part1 ? rev->num_threads : options.num_threads;
   const int32_t p1_style          = to_part1 ? rev->code_block_style : -1;
   const int32_t prog_order        = to_part1 ? rev->progression_order : fwd->progression_order;
+  const bool drop_profile         = to_part1 ? rev->drop_profile : fwd->drop_profile;
   if (prog_order < -1 || prog_order > 4)
     open_htj2k::detail::fail("transcoder: the progression order must be LRCP, RLCP, RPCL, PCRL or CPRL.");
   transcode_stats stats;
@@ -920,7 +921,6 @@ size_t transcode_impl(const uint8_t *in, size_t in_len, std::vector<uint8_t> &ou
   hout.COD->set_Cmodes(out_style(hout.COD->get_Cmodes()));
   for (auto &c : hout.COC) c->set_Cmodes(out_style(c->get_Cmodes()));
   if (!keep_layers) hout.COD->set_number_of_layers(1);
-  if (prog_order >= 0) hout.COD->set_progression_order(static_cast<uint8_t>(prog_order));
   if (to_part1) {
     // Rsiz without bit 14 (no CAP marker segment).  A CPF marker segment (ISO/IEC 15444-15) gives
     // the profile of the corresponding Part 1 codestream, its Rsiz plus one: Rsiz is restored from it
@@ -938,6 +938,33 @@ size_t transcode_impl(const uint8_t *in, size_t in_len, std::vector<uint8_t> &ou
     hout.CPF->set_Pcpf(static_cast<uint16_t>(rsiz_in + 1));
     hout.SIZ->set_cap_capability();
   }
+  // A profile (Rsiz bits 0-13 of a Part 1 codestream: digital cinema, broadcast, IMF, Profile 0 or
+  // 1, ...) may require a progression order and tile-parts of its own.  The transcoder knows no
+  // profile's rules, so it changes the order of a codestream that declares one only when asked to
+  // drop the profile: the output then declares none (Rsiz, or the CPF of an HTJ2K output, says
+  // "no restrictions").  Bit 15 (Part 2) is kept; its other bits are Part 2 capabilities, not a
+  // profile.
+  auto profile_of   = [](uint16_t r) { return static_cast<uint16_t>((r & 0x8000) ? 0 : (r & 0x3FFF)); };
+  auto change_order = [&](COD_marker &cod) {
+    if (prog_order < 0 || cod.get_progression_order() == prog_order) return;
+    const uint16_t prof = to_part1 ? profile_of(hout.SIZ->get_Rsiz())
+                                   : profile_of(static_cast<uint16_t>(hout.CPF->get_Pcpf()[0] - 1));
+    if (prof != 0) {
+      if (!drop_profile)
+        open_htj2k::detail::fail(
+            "transcoder: the input declares a profile (Rsiz 0x%04X), which may require a progression "
+            "order of its own; the order is not changed. Use -drop_profile (library: drop_profile) to "
+            "change it anyway: the output then declares no profile and may not meet the requirements "
+            "of that profile.",
+            static_cast<unsigned>(prof));
+      if (to_part1)
+        hout.SIZ->set_Rsiz(static_cast<uint16_t>(hout.SIZ->get_Rsiz() & ~0x3FFF));
+      else
+        hout.CPF->set_Pcpf(static_cast<uint16_t>(((hout.CPF->get_Pcpf()[0] - 1) & ~0x3FFF) + 1));
+    }
+    cod.set_progression_order(static_cast<uint8_t>(prog_order));
+  };
+  change_order(*hout.COD);
   // The input packets are read in the order its POC marker segments give.  They are written again
   // in the order of the COD, a progression order every packet set can be put in, so the output
   // needs no progression order changes.
@@ -1114,7 +1141,7 @@ size_t transcode_impl(const uint8_t *in, size_t in_len, std::vector<uint8_t> &ou
         ov.COD = std::unique_ptr<COD_marker>(new COD_marker(*th->COD));
         ov.COD->set_Cmodes(out_style(ov.COD->get_Cmodes()));
         if (!keep_layers) ov.COD->set_number_of_layers(1);
-        if (prog_order >= 0) ov.COD->set_progression_order(static_cast<uint8_t>(prog_order));
+        change_order(*ov.COD);
         has_override = true;
       }
       for (const auto &c : th->COC) {

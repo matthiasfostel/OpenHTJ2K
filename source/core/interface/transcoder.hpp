@@ -133,8 +133,11 @@ struct transcode_options {
   bool jph_output      = false;  // write a JPH file (ISO/IEC 15444-15) instead of the codestream alone
   unsigned num_threads = 0;      // code-block worker threads; 0 = all hardware threads, 1 = none
   // Progression order of the output: -1 (default) that of the input's COD; 0..4 LRCP, RLCP, RPCL,
-  // PCRL, CPRL.
+  // PCRL, CPRL.  A codestream that declares a profile (Rsiz bits 0-13, or the CPF marker segment of
+  // an HTJ2K input) is refused when the order would change, since a profile may require its own
+  // order; with drop_profile the order is changed and the output declares no profile.
   int32_t progression_order = -1;
+  bool drop_profile         = false;
 };
 
 // Transcodes the Part 1 codestream [in, in + in_len) into the HTJ2K codestream `out`.
@@ -180,8 +183,9 @@ struct transcode_to_part1_options {
   // code-block style, which an HT code-block uses only for CAUSAL and a Part 1 one of a mixed
   // codestream for all of them.
   int32_t code_block_style  = -1;
-  unsigned num_threads      = 0;   // code-block worker threads; 0 = all hardware threads, 1 = none
-  int32_t progression_order = -1;  // as in transcode_options
+  unsigned num_threads      = 0;      // code-block worker threads; 0 = all hardware threads, 1 = none
+  int32_t progression_order = -1;     // as in transcode_options
+  bool drop_profile         = false;  // as in transcode_options
 };
 
 OPENHTJ2K_EXPORT size_t transcode_htj2k_to_part1(const uint8_t *in, size_t in_len,

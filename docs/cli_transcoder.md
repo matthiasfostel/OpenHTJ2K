@@ -61,6 +61,15 @@ open_htj2k_transcode -i <input> -o <output> [options...]
     `-Cmodes "BYPASS|ERTERM"`), or `0` for none. By default those of the input's
     code-block style: CAUSAL for HT code-blocks, all six for the Part 1
     code-blocks of a mixed codestream.
+- `-order LRCP|RLCP|RPCL|PCRL|CPRL` (both directions)
+  - The progression order of the output, in the COD of the main header and of
+    any tile-part header. By default that of the input's COD. See
+    [Progression order](#progression-order).
+  - Refused for an input that declares a profile, unless `-drop_profile` is
+    given.
+- `-drop_profile` (with `-order`)
+  - Change the order of an input that declares a profile. The output then
+    declares no profile, and may not meet the requirements of the input's.
 - `-num_threads N`
   - Worker threads for the code-block loop. `0` (default) uses all hardware
     threads, `1` none. The output is identical for every `N`.
@@ -82,6 +91,12 @@ open_htj2k_transcode -i in.jp2 -o out.jph
 # A raw Part 1 codestream of Y, Cb, Cr components to a JPH file that says so
 open_htj2k_transcode -i in.j2c -o out.jph -jph_color_space YCC
 
+# Keep the layers and write them resolution first
+open_htj2k_transcode -i in.j2k -o out.j2c -layers keep -order RPCL
+
+# The same for a file that declares a profile (Profile 0 here): it is dropped
+open_htj2k_transcode -i p0.j2k -o out.j2c -layers keep -order RPCL -drop_profile
+
 # Keep the layers, and go back to Part 1 with the original code-block switches
 open_htj2k_transcode -i in.j2k -o ht.j2c -layers keep
 open_htj2k_transcode -i ht.j2c -o back.j2k -Cmodes "RESTART|ERTERM"
@@ -101,13 +116,14 @@ code-blocks were coded exactly or cut.
 | Quality layers | as coded | one; with `-layers keep` those of the input (see [Layers](#layers)) |
 | Rsiz | as coded (a Part 1 profile, for example) | 0x4000: a CAP marker segment follows (bit 15 is kept) |
 | CAP marker segment | none | added (HTREV when every component is reversible, else HTIRV, which includes mixed filters; RGN when an RGN marker segment is kept; HETEROGENEOUS when a tile-part header has COD, COC, QCD, QCC or RGN) |
-| SIZ, QCD, QCC, RGN, COM, CRG, tiling, precincts, progression order, SOP/EPH | | kept |
+| SIZ, QCD, QCC, RGN, COM, CRG, tiling, precincts, SOP/EPH | | kept |
+| Progression order | | kept; with `-order`, the one given (see [Progression order](#progression-order)) |
 | COD/COC/QCD/QCC/RGN/COM in tile-part headers | | kept |
 | PLT | | written again for the output's packets |
 | TLM | | written again (for more than one tile) |
 | POC | read in its order | not written; packets are in the COD's progression order |
 | PPM | packet headers read from it | not written; packet headers are inline |
-| CPF | | written: the input's Rsiz plus one (the profile of the corresponding Part 1 codestream), for a transcode back |
+| CPF | | written: the input's Rsiz plus one (the profile of the corresponding Part 1 codestream), for a transcode back; 1 (no profile) when `-drop_profile` changed the order |
 | PLM | | not written |
 
 The output decodes to the same image as the input in every case except these:
@@ -195,6 +211,33 @@ OpenJPEG (2.5.0 and 2.5.4 tried) does not read placeholder passes: it rejects
 `keep` output that has them, as it rejects the guideline's own example files.
 The guideline asks every HTJ2K decoder to handle placeholder passes (section 5);
 until OpenJPEG does, use `merge` for files that OpenJPEG must read.
+
+## Progression order
+
+The transcoder writes every packet again, in the order of the output's COD.
+`-order` sets that order: in the COD of the main header and in every COD of a
+tile-part header. The packets are the same, in another order, so the output
+decodes to the same image in every order, and to the same image at each
+reduced resolution. PLT and the SOP sequence numbers follow the new order.
+As without `-order`, POC marker segments are not written, and each tile is
+one tile-part.
+
+An order changes little with one quality layer (`-layers merge`, the default
+for a Part 1 input): LRCP and RLCP are then the same order. It matters most
+with `-layers keep`, or for an HTJ2K input, whose layers are kept by default.
+
+**Profiles.** A codestream may declare a profile in Rsiz (bits 0-13; for an
+HTJ2K codestream in the CPF marker segment): Profile 0 or 1, digital cinema,
+broadcast, IMF. Some profiles require an order or tile-parts of their own
+(digital cinema, for instance, CPRL and one tile-part per component). The
+transcoder does not check the rules of each profile, so it refuses to change
+the order of a codestream that declares any profile. With `-drop_profile` it
+changes the order and the output declares no profile (Rsiz 0 for a Part 1
+output, a CPF of 1 for an HTJ2K one; bit 15, Part 2, is kept). The output may
+then not meet the requirements of the input's profile. Asking for the order
+the input already has is not a change: the profile is kept. Of the conformance
+streams, those with Profile 0 or 1 (and the HTJ2K ones made from them) need
+`-drop_profile`.
 
 ## HTJ2K to Part 1
 
@@ -319,6 +362,8 @@ opt.num_threads  = 0;                          // all hardware threads
 opt.partial_plane = open_htj2k::transcode_partial_plane::refine;
 opt.layers       = open_htj2k::transcode_layers::merge;  // keep: the input's layers
 opt.jph_output   = false;                      // true: a JPH file
+opt.progression_order = -1;                    // the input's; 0..4: LRCP, RLCP, RPCL, PCRL, CPRL
+opt.drop_profile = false;                      // true: change the order of a profiled input anyway
 open_htj2k::transcode_stats stats;
 opt.stats        = &stats;
 

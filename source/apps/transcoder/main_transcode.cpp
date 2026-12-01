@@ -75,6 +75,12 @@ static void usage(const char *prog) {
       "  -Cmodes 0|<flags joined by '|'>  HTJ2K input only: the Part 1 code-block switches of the\n"
       "      output, BYPASS, RESET, RESTART, CAUSAL, ERTERM, SEGMARK (e.g. -Cmodes \"BYPASS|ERTERM\");\n"
       "      0 = none. By default those of the input's code-block style (CAUSAL for HT blocks).\n"
+      "  -order LRCP|RLCP|RPCL|PCRL|CPRL  the progression order of the output (both directions). By\n"
+      "      default that of the input. Refused for an input that declares a profile (digital\n"
+      "      cinema, broadcast, IMF, Profile 0 or 1, ...), which may require an order of its own,\n"
+      "      unless -drop_profile is given.\n"
+      "  -drop_profile  with -order: change the order of an input that declares a profile; the\n"
+      "      output then declares no profile and may not meet the requirements of that profile.\n"
       "  -num_threads N  worker threads for the code-block loop (0 = all hardware threads, default;\n"
       "      1 = single-threaded). The output is identical for every N.\n"
       "  Memory: the input and the output are held whole, and the tiles are transcoded one at a\n"
@@ -125,6 +131,8 @@ int main(int argc, char *argv[]) {
         return EXIT_FAILURE;
       }
       opt.progression_order = opt1.progression_order = k;
+    } else if (std::strcmp(argv[i], "-drop_profile") == 0) {
+      opt.drop_profile = opt1.drop_profile = true;
     } else if (std::strcmp(argv[i], "-copy_input") == 0) {
       copy_input = true;
     } else if (std::strcmp(argv[i], "-partial") == 0 && i + 1 < argc) {
@@ -223,6 +231,10 @@ int main(int argc, char *argv[]) {
     to_part1 = open_htj2k::transcode_input_is_htj2k(in.data(), in.size() - 16);
   } catch (std::exception &exc) {
     std::printf("ERROR: cannot read the main header of %s: %s\n", in_name.c_str(), exc.what());
+    return EXIT_FAILURE;
+  }
+  if (opt.drop_profile && opt.progression_order < 0) {
+    std::printf("ERROR: -drop_profile goes with -order\n");
     return EXIT_FAILURE;
   }
   if (to_part1 && (partial_set || cs_set)) {
