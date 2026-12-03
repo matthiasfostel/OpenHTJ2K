@@ -278,6 +278,11 @@ decomposition levels, code-block size and style, precincts, sub-sampling, RGN)
 the order does not change. The Profile 0 and 1 conformance streams use all five
 orders between them.
 
+This was checked against Table A.45 of Rec. ITU-T T.800 (11/2015), which ITU
+publishes free of charge with the text of ISO/IEC 15444-1:
+<https://www.itu.int/rec/T-REC-T.800-201511-S>. The table is in A.10, "Codestream
+restrictions conforming to this Recommendation | International Standard".
+
 ## HTJ2K to Part 1
 
 For an HTJ2K input the tool writes a Part 1 codestream. Every code-block is
