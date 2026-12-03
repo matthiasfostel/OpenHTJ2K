@@ -258,24 +258,25 @@ profile. The transcoder does not write PRF in any case, with or without
 round trip as an Rsiz profile is.
 
 Profile 0 and Profile 1 (Rsiz 1 and 2) are general-purpose restrictions from
-ISO/IEC 15444-1 Amendment 1, now its Table A.45: Profile 0 for low-complexity
-devices, with tiles of at most 128x128, and Profile 1 for most other uses,
-with tiles of at most 1024x1024; both need a resolution level of at most
-128x128. They are kept, with any order, because as far as can be told they set
-no progression order:
+ISO/IEC 15444-1 Amendment 1, now its Table A.45 (A.10; Rec. ITU-T T.800 has
+the same text). Profile 0 is for maximum interchange, with tiles of 128x128 or
+one tile, and Profile 1 for medium interchange; both need a resolution level of
+at most 128x128. They are kept, with any order, because Table A.45 sets no
+progression order. The rows of Profile 0 that concern what the transcoder
+writes hold in every order:
 
-- Their conformance streams use all five orders: LRCP, RLCP, PCRL and CPRL
-  under Profile 0; LRCP, RPCL and PCRL under Profile 1.
-- The draft of the conformance testing standard (ISO/IEC 15444-4) tests the
-  five orders, and POC, for Profile 0.
-- The Profile 0 checks of Kakadu that concern the order are that COD and COC
-  appear in the main header only, and that the first progression of the first
-  POC starts from resolution and component 0. `-order` sets the main header's
-  COD (a Profile 0 input has no other COD), and the transcoder writes no POC.
+- COD, COC, QCD and QCC in the main header only: `-order` sets the main
+  header's COD, and a Profile 0 input has no other.
+- No PPM or PPT: packet headers are written inline.
+- A POC, if present, starts from resolution and component 0: no POC is
+  written.
+- The tile-parts with TPsot = 0 come first, in tile order: each tile is one
+  tile-part, written in tile order.
 
-What they do restrict (tile size, decomposition levels, code-block size,
-precincts, sub-sampling, PPM/PPT) the transcoder does not change. Table A.45
-itself, which this rests on, has not been checked.
+Profile 1 restricts none of these. The rest (tile size and origin,
+decomposition levels, code-block size and style, precincts, sub-sampling, RGN)
+the order does not change. The Profile 0 and 1 conformance streams use all five
+orders between them.
 
 ## HTJ2K to Part 1
 

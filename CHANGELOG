@@ -10,8 +10,8 @@
   broadcast, IMF, ...; or a PRF marker segment) is refused, since such a profile may require its own
   order, unless `-drop_profile` (library: `drop_profile`) is given; the output
   then declares no profile, and the transcoder prints a warning naming it
-  (library: `dropped_profile`). Profile 0 and 1, which as far as can be told
-  set no order, are kept. The two option structs have new fields, so code
+  (library: `dropped_profile`). Profile 0 and 1, whose restrictions
+  (ISO/IEC 15444-1 Table A.45) set no order, are kept. The two option structs have new fields, so code
   built against an earlier header must be rebuilt.
 
 ## Fixed

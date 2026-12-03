@@ -946,14 +946,15 @@ size_t transcode_impl(const uint8_t *in, size_t in_len, std::vector<uint8_t> &ou
   // the output then declares none (Rsiz, or the CPF of an HTJ2K output, says "no restrictions").
   // Bit 15 (Part 2) is kept; its other bits are Part 2 capabilities, not a profile.
   //
-  // Profile 0 and Profile 1 (Rsiz 1 and 2, ISO/IEC 15444-1 Table A.45) are not refused: as far as
-  // can be told without that table, they set no progression order.  Their conformance streams use
-  // all five orders; the conformance testing draft (15444-4) tests the five orders for Profile 0;
-  // and the profile checks of Kakadu name no order, only that a Profile 0 codestream has COD/COC in
-  // the main header alone (the order is set there; a Profile 0 input has no tile-part COD) and that
-  // the first progression of its first POC starts from resolution and component 0 (no POC is
-  // written).  Tile size, decomposition levels, code-blocks, precincts and sub-sampling, which they
-  // do restrict, are not changed.  To be confirmed against Table A.45.
+  // Profile 0 and Profile 1 (Rsiz 1 and 2) are not refused: their restrictions (Rec. ITU-T T.800 |
+  // ISO/IEC 15444-1, A.10, Table A.45; checked against T.800 (11/2015)) set no progression order.
+  // Those of Profile 0 that concern the packets and headers the transcoder writes hold for any order:
+  // COD, COC, QCD and QCC in the main header only (the order is set there; a Profile 0 input has no
+  // others); no PPM or PPT (packet headers are written inline); a POC, if any, starting from
+  // resolution and component 0 (no POC is written); and the tile-parts with TPsot = 0 first, in tile
+  // order (each tile is one tile-part, written in tile order).  Profile 1 restricts none of these.
+  // Tile size, origin, decomposition levels, code-block size and style, precincts, sub-sampling and
+  // RGN, which they also restrict, are not changed by the order.
   //
   // A PRF marker segment (15444-1, A.5.3) declares a profile numbered 4096 or above, next to Rsiz (the
   // one conformance stream with one, 4KuF_H0L1_arri_1bpp, has Part 2 bits in Rsiz).  No such profile
