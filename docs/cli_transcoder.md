@@ -66,7 +66,8 @@ open_htj2k_transcode -i <input> -o <output> [options...]
     any tile-part header. By default that of the input's COD. See
     [Progression order](#progression-order).
   - Refused for an input that declares a profile other than Profile 0 or 1
-    (digital cinema, broadcast, IMF, ...), unless `-drop_profile` is given.
+    (digital cinema, broadcast, IMF, a PRF marker segment, ...), unless
+    `-drop_profile` is given.
 - `-drop_profile` (with `-order`)
   - Change the order of an input that declares such a profile. The output
     then declares no profile, and may not meet the requirements of the
@@ -126,6 +127,7 @@ code-blocks were coded exactly or cut.
 | TLM | | written again (for more than one tile) |
 | POC | read in its order | not written; packets are in the COD's progression order |
 | PPM | packet headers read from it | not written; packet headers are inline |
+| PRF | read | not written: the output declares no PRF profile (see [Progression order](#progression-order)) |
 | CPF | | written: the input's Rsiz plus one (the profile of the corresponding Part 1 codestream), for a transcode back; 1 (no profile) when `-drop_profile` changed the order |
 | PLM | | not written |
 
@@ -247,6 +249,13 @@ With `-drop_profile` it changes the order and the output declares no profile
 kept). The output may then not meet the requirements of the input's profile.
 Asking for the order the input already has is not a change: the profile is
 kept.
+
+A PRF marker segment (ISO/IEC 15444-1:2019 and later) declares a profile
+numbered 4096 or above, next to Rsiz. No such profile is Profile 0 or 1, so an
+input with a PRF is refused, and with `-drop_profile` the warning names the PRF
+profile. The transcoder does not write PRF in any case, with or without
+`-order`: its output declares no PRF profile, so the profile is not kept on a
+round trip as an Rsiz profile is.
 
 Profile 0 and Profile 1 (Rsiz 1 and 2) are general-purpose restrictions from
 ISO/IEC 15444-1 Amendment 1, now its Table A.45: Profile 0 for low-complexity
@@ -411,8 +420,8 @@ opt.layers       = open_htj2k::transcode_layers::merge;  // keep: the input's la
 opt.jph_output   = false;                      // true: a JPH file
 opt.progression  = open_htj2k::transcode_progression::input;  // or lrcp, rlcp, rpcl, pcrl, cprl
 opt.drop_profile = false;                      // true: change the order of a profiled input anyway
-uint16_t dropped = 0;
-opt.dropped_profile = &dropped;                // optional: the profile (Rsiz) dropped, 0 if none
+uint64_t dropped = 0;
+opt.dropped_profile = &dropped;                // optional: the profile dropped (PRF number, else Rsiz), 0 if none
 open_htj2k::transcode_stats stats;
 opt.stats        = &stats;
 

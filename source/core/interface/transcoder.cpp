@@ -806,7 +806,7 @@ size_t transcode_impl(const uint8_t *in, size_t in_len, std::vector<uint8_t> &ou
   const int32_t p1_style          = to_part1 ? rev->code_block_style : -1;
   const int32_t prog_order        = static_cast<int32_t>(to_part1 ? rev->progression : fwd->progression);
   const bool drop_profile         = to_part1 ? rev->drop_profile : fwd->drop_profile;
-  uint16_t *const dropped_profile = to_part1 ? rev->dropped_profile : fwd->dropped_profile;
+  uint64_t *const dropped_profile = to_part1 ? rev->dropped_profile : fwd->dropped_profile;
   if (dropped_profile != nullptr) *dropped_profile = 0;
   if (prog_order < -1 || prog_order > 4)
     open_htj2k::detail::fail("transcoder: the progression order must be LRCP, RLCP, RPCL, PCRL or CPRL.");
@@ -954,21 +954,38 @@ size_t transcode_impl(const uint8_t *in, size_t in_len, std::vector<uint8_t> &ou
   // the first progression of its first POC starts from resolution and component 0 (no POC is
   // written).  Tile size, decomposition levels, code-blocks, precincts and sub-sampling, which they
   // do restrict, are not changed.  To be confirmed against Table A.45.
-  auto profile_of   = [](uint16_t r) { return static_cast<uint16_t>((r & 0x8000) ? 0 : (r & 0x3FFF)); };
-  auto order_free   = [](uint16_t prof) { return prof == 0 || prof == 1 || prof == 2; };
-  auto change_order = [&](COD_marker &cod) {
+  //
+  // A PRF marker segment (15444-1, A.5.3) declares a profile numbered 4096 or above, next to Rsiz (the
+  // one conformance stream with one, 4KuF_H0L1_arri_1bpp, has Part 2 bits in Rsiz).  No such profile
+  // is Profile 0 or 1, so a PRF counts as a profile that may require an order of its own.  The
+  // transcoder does not write PRF (it has no writer), so the output never declares a PRF profile,
+  // with or without -order; carrying it through, also in the CPF of an HTJ2K output, is left for
+  // later.
+  auto profile_of    = [](uint16_t r) { return static_cast<uint16_t>((r & 0x8000) ? 0 : (r & 0x3FFF)); };
+  auto order_free    = [](uint16_t prof) { return prof == 0 || prof == 1 || prof == 2; };
+  const uint64_t prf = (hout.PRF != nullptr) ? hout.PRF->get_PRFnum() : 0;
+  auto change_order  = [&](COD_marker &cod) {
     if (prog_order < 0 || cod.get_progression_order() == prog_order) return;
     const uint16_t prof = to_part1 ? profile_of(hout.SIZ->get_Rsiz())
-                                   : profile_of(static_cast<uint16_t>(hout.CPF->get_Pcpf()[0] - 1));
-    if (!order_free(prof)) {
-      if (!drop_profile)
+                                    : profile_of(static_cast<uint16_t>(hout.CPF->get_Pcpf()[0] - 1));
+    if (!order_free(prof) || prf != 0) {
+      if (!drop_profile) {
+        if (prf != 0)
+          open_htj2k::detail::fail(
+              "transcoder: the input declares a profile (PRF profile %llu), which may require a "
+               "progression order of its own; the order is not changed. Use -drop_profile (library: "
+               "drop_profile) to change it anyway: the output then declares no profile and may not meet "
+               "the requirements of that profile.",
+              static_cast<unsigned long long>(prf));
         open_htj2k::detail::fail(
             "transcoder: the input declares a profile (Rsiz 0x%04X), which may require a progression "
-            "order of its own; the order is not changed. Use -drop_profile (library: drop_profile) to "
-            "change it anyway: the output then declares no profile and may not meet the requirements "
-            "of that profile.",
+             "order of its own; the order is not changed. Use -drop_profile (library: drop_profile) to "
+             "change it anyway: the output then declares no profile and may not meet the requirements "
+             "of that profile.",
             static_cast<unsigned>(prof));
-      if (dropped_profile != nullptr) *dropped_profile = prof;
+      }
+      if (dropped_profile != nullptr) *dropped_profile = (prf != 0) ? prf : prof;
+      hout.PRF.reset();
       if (to_part1)
         hout.SIZ->set_Rsiz(static_cast<uint16_t>(hout.SIZ->get_Rsiz() & ~0x3FFF));
       else

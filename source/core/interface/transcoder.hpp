@@ -123,9 +123,10 @@ enum class transcode_colour_space {
 
 // The progression order of the output (ISO/IEC 15444-1, B.12).  The values after input are those of
 // the COD marker segment (Sprog).  A codestream that declares a profile other than Profile 0 or 1
-// (Rsiz bits 0-13, or the CPF marker segment of an HTJ2K input: digital cinema, broadcast, IMF, ...)
-// is refused when the order would change, since such a profile may require an order of its own; with
-// drop_profile the order is changed and the output declares no profile.  Profile 0 and 1 are kept.
+// (Rsiz bits 0-13, or the CPF marker segment of an HTJ2K input: digital cinema, broadcast, IMF, ...;
+// or a PRF marker segment) is refused when the order would change, since such a profile may require an
+// order of its own; with drop_profile the order is changed and the output declares no profile.  Profile 0
+// and 1 are kept.
 enum class transcode_progression : int32_t {
   input = -1,  // (default) the order of the input's COD
   lrcp  = 0,   // layer, resolution, component, position
@@ -148,8 +149,9 @@ struct transcode_options {
   unsigned num_threads = 0;      // code-block worker threads; 0 = all hardware threads, 1 = none
   transcode_progression progression = transcode_progression::input;
   bool drop_profile                 = false;  // change the order of an input that declares a profile
-  // optional: receives the profile (Rsiz bits 0-13) that drop_profile dropped, or 0 if none was
-  uint16_t *dropped_profile = nullptr;
+  // optional: receives the profile that drop_profile dropped, or 0 if none was: the number of a PRF
+  // marker segment's profile (4096 or above) if the input has one, else Rsiz bits 0-13
+  uint64_t *dropped_profile = nullptr;
 };
 
 // Transcodes the Part 1 codestream [in, in + in_len) into the HTJ2K codestream `out`.
@@ -198,7 +200,7 @@ struct transcode_to_part1_options {
   unsigned num_threads              = 0;  // code-block worker threads; 0 = all hardware threads, 1 = none
   transcode_progression progression = transcode_progression::input;  // as in transcode_options
   bool drop_profile                 = false;                         // as in transcode_options
-  uint16_t *dropped_profile         = nullptr;                       // as in transcode_options
+  uint64_t *dropped_profile         = nullptr;                       // as in transcode_options
 };
 
 OPENHTJ2K_EXPORT size_t transcode_htj2k_to_part1(const uint8_t *in, size_t in_len,

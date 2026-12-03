@@ -287,6 +287,26 @@ if(TARGET open_htj2k_transcode)
   tc_order_same(order_partial_drop "-partial@@drop" RPCL)
   tc_order_same(order_partial_keep "-partial@@keep" PCRL)
   tc_order_same(order_partial_refine_layers "-partial@@refine@@-layers@@keep" CPRL)
+  # A PRF marker segment declares a profile of 4096 or above, which may require an order of its own:
+  # prf_part1.j2k is p0_09 with a PRF (profile 4096) after SIZ, prf_ht.j2c the HTJ2K transcode of p0_09
+  # with one after CAP.  -order is refused without -drop_profile; with it the order changes, the
+  # transcoder warns, and the output has no PRF, as without -order (the transcoder writes none) and no
+  # profile in CPF or Rsiz.  The input's own order (LRCP) is no change: no refusal, no warning.
+  tc_add(order_prf_refused INPUT ${_tc_data}/prf_part1.j2k MODE reject TRANS_ARGS "-order@@RPCL"
+         PATTERN "PRF profile 4096.*-drop_profile")
+  tc_add(order_prf_refused_ht INPUT ${_tc_data}/prf_ht.j2c MODE reject TRANS_ARGS "-order@@RPCL"
+         PATTERN "PRF profile 4096.*-drop_profile")
+  tc_add(order_prf_drop INPUT ${_tc_data}/prf_part1.j2k TRANS_ARGS "-order@@RPCL@@-drop_profile")
+  tc_add(order_prf_drop_ht INPUT ${_tc_data}/prf_ht.j2c TRANS_ARGS "-order@@RPCL@@-drop_profile")
+  tc_order_warning(order_prf_warning ${_tc_data}/prf_part1.j2k "-order@@RPCL@@-drop_profile"
+                   "WARNING: the input's profile \\(PRF profile 4096\\) was dropped" PASS_REGULAR_EXPRESSION)
+  tc_order_warning(order_prf_same ${_tc_data}/prf_part1.j2k "-order@@LRCP" "was dropped|ERROR"
+                   FAIL_REGULAR_EXPRESSION)
+  tc_order_header(order_header_prf ${_tc_data}/prf_part1.j2k "-order@@RPCL@@-drop_profile"
+                  "ff52000c00020001000504044000;ff5900040001" "ff5600040001")
+  tc_order_header(order_header_prf_to_part1 ${_tc_data}/prf_ht.j2c "-order@@RPCL@@-drop_profile"
+                  "ff5100290000;ff52000c00020001000504040000" "ff5600040001")
+  tc_order_header(order_header_prf_default ${_tc_data}/prf_part1.j2k "" "ff5900040001" "ff5600040001")
   # A COD in a tile-part header takes the order too: marker_coc_tile_cod has a COD in the main header
   # and in tile 1's header, both LRCP and alike.  In RPCL the decode is that of the input, and no COD
   # is left in LRCP.
