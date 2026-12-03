@@ -272,6 +272,21 @@ if(TARGET open_htj2k_transcode)
            "-DHEX=00000014667479706a706820000000006a706820;0000000f636f6c720100000000001100;0000001a72657320;00000025786d6c203c6f726465722d746573743e6b6570743c2f6f726465722d746573743e;0000002c75756964000102030405060708090a0b0c0d0e0f;ff52000c00020001000504044000"
            -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/transcoder_markers.cmake)
   set_tests_properties(tc_order_file_boxes_header PROPERTIES LABELS transcoder)
+  # -order with -partial drop and keep, whose output does not decode as the input: the output with
+  # -order must decode as the output without it, and taken back to Part 1 in that output's order (LRCP,
+  # the encoder's) be the same bytes (tests/transcoder_order_same.cmake).  The input is a lossy stream of
+  # the encoder with four layers, in which about half the code-blocks are cut part-way through a
+  # bit-plane; the default, refine, is covered by the tests above.
+  function(tc_order_same name trans_args order)
+    add_test(NAME tc_${name} COMMAND ${CMAKE_COMMAND} -DDEC=$<TARGET_FILE:open_htj2k_dec>
+             -DTRANS=$<TARGET_FILE:open_htj2k_transcode> -DENC=$<TARGET_FILE:open_htj2k_enc> -DENC_IN=${_K}
+             "-DENC_ARGS=${_tc_layers}" "-DTRANS_ARGS=${trans_args}" -DORDER=${order} -DBACK_ORDER=LRCP
+             -DWORK=${_tc_work}/${name} -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/transcoder_order_same.cmake)
+    set_tests_properties(tc_${name} PROPERTIES LABELS transcoder)
+  endfunction()
+  tc_order_same(order_partial_drop "-partial@@drop" RPCL)
+  tc_order_same(order_partial_keep "-partial@@keep" PCRL)
+  tc_order_same(order_partial_refine_layers "-partial@@refine@@-layers@@keep" CPRL)
   # A COD in a tile-part header takes the order too: marker_coc_tile_cod has a COD in the main header
   # and in tile 1's header, both LRCP and alike.  In RPCL the decode is that of the input, and no COD
   # is left in LRCP.

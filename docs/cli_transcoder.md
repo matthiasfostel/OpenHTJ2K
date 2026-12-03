@@ -228,6 +228,10 @@ boxes (colour, resolution, XML, UUID, ...) are kept as they were, and a JPH
 output has its own file type box (brand `jph `), so a profile brand of a JP2
 input's file type box (`J2P0`, `J2P1`) is not carried over.
 
+`-order` works with every `-partial` mode: the mode decides how each
+code-block is coded, before any packet is written, and the order only where
+its packets go. The code-blocks are coded the same in every order.
+
 An order changes little with one quality layer (`-layers merge`, the default
 for a Part 1 input): LRCP and RLCP are then the same order. It matters most
 with `-layers keep`, or for an HTJ2K input, whose layers are kept by default.
