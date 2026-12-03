@@ -806,6 +806,8 @@ size_t transcode_impl(const uint8_t *in, size_t in_len, std::vector<uint8_t> &ou
   const int32_t p1_style          = to_part1 ? rev->code_block_style : -1;
   const int32_t prog_order        = static_cast<int32_t>(to_part1 ? rev->progression : fwd->progression);
   const bool drop_profile         = to_part1 ? rev->drop_profile : fwd->drop_profile;
+  uint16_t *const dropped_profile = to_part1 ? rev->dropped_profile : fwd->dropped_profile;
+  if (dropped_profile != nullptr) *dropped_profile = 0;
   if (prog_order < -1 || prog_order > 4)
     open_htj2k::detail::fail("transcoder: the progression order must be LRCP, RLCP, RPCL, PCRL or CPRL.");
   transcode_stats stats;
@@ -966,6 +968,7 @@ size_t transcode_impl(const uint8_t *in, size_t in_len, std::vector<uint8_t> &ou
             "change it anyway: the output then declares no profile and may not meet the requirements "
             "of that profile.",
             static_cast<unsigned>(prof));
+      if (dropped_profile != nullptr) *dropped_profile = prof;
       if (to_part1)
         hout.SIZ->set_Rsiz(static_cast<uint16_t>(hout.SIZ->get_Rsiz() & ~0x3FFF));
       else

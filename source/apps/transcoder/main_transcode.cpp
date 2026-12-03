@@ -97,8 +97,10 @@ int main(int argc, char *argv[]) {
   open_htj2k::transcode_options opt;
   open_htj2k::transcode_to_part1_options opt1;
   open_htj2k::transcode_stats stats;
-  opt.stats       = &stats;
-  bool copy_input = false;
+  opt.stats                = &stats;
+  uint16_t dropped_profile = 0;
+  opt.dropped_profile = opt1.dropped_profile = &dropped_profile;
+  bool copy_input                            = false;
   // The options that are for one direction only, to refuse them for the other.
   bool cmodes_set = false, partial_set = false, cs_set = false;
   for (int i = 1; i < argc; ++i) {
@@ -288,6 +290,11 @@ int main(int argc, char *argv[]) {
   ofs.write(reinterpret_cast<const char *>(out.data()), static_cast<std::streamsize>(out.size()));
   ofs.close();
 
+  if (dropped_profile != 0)
+    std::printf(
+        "WARNING: the input's profile (Rsiz 0x%04X) was dropped (-drop_profile): the output declares no "
+        "profile and may not meet the requirements of that profile\n",
+        static_cast<unsigned>(dropped_profile));
   const size_t in_size = in.size() - 16;
   if (to_part1) {
     std::printf("Input (HTJ2K)    = %zu bytes\nOutput (Part 1)  = %zu bytes (%.1f%% of input)\n", in_size,

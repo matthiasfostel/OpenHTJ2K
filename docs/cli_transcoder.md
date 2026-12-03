@@ -70,7 +70,9 @@ open_htj2k_transcode -i <input> -o <output> [options...]
 - `-drop_profile` (with `-order`)
   - Change the order of an input that declares such a profile. The output
     then declares no profile, and may not meet the requirements of the
-    input's.
+    input's. The transcoder prints a warning naming the profile when it drops
+    one; it keeps the profile, and prints nothing, when the order does not
+    change.
 - `-num_threads N`
   - Worker threads for the code-block loop. `0` (default) uses all hardware
     threads, `1` none. The output is identical for every `N`.
@@ -402,6 +404,8 @@ opt.layers       = open_htj2k::transcode_layers::merge;  // keep: the input's la
 opt.jph_output   = false;                      // true: a JPH file
 opt.progression  = open_htj2k::transcode_progression::input;  // or lrcp, rlcp, rpcl, pcrl, cprl
 opt.drop_profile = false;                      // true: change the order of a profiled input anyway
+uint16_t dropped = 0;
+opt.dropped_profile = &dropped;                // optional: the profile (Rsiz) dropped, 0 if none
 open_htj2k::transcode_stats stats;
 opt.stats        = &stats;
 

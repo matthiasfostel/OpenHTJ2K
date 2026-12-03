@@ -148,6 +148,8 @@ struct transcode_options {
   unsigned num_threads = 0;      // code-block worker threads; 0 = all hardware threads, 1 = none
   transcode_progression progression = transcode_progression::input;
   bool drop_profile                 = false;  // change the order of an input that declares a profile
+  // optional: receives the profile (Rsiz bits 0-13) that drop_profile dropped, or 0 if none was
+  uint16_t *dropped_profile = nullptr;
 };
 
 // Transcodes the Part 1 codestream [in, in + in_len) into the HTJ2K codestream `out`.
@@ -196,6 +198,7 @@ struct transcode_to_part1_options {
   unsigned num_threads              = 0;  // code-block worker threads; 0 = all hardware threads, 1 = none
   transcode_progression progression = transcode_progression::input;  // as in transcode_options
   bool drop_profile                 = false;                         // as in transcode_options
+  uint16_t *dropped_profile         = nullptr;                       // as in transcode_options
 };
 
 OPENHTJ2K_EXPORT size_t transcode_htj2k_to_part1(const uint8_t *in, size_t in_len,

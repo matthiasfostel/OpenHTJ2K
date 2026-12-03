@@ -219,10 +219,11 @@ if(TARGET open_htj2k_transcode)
   # The header.  p1_04 (Profile 1, LRCP) in RPCL: COD order 2, CPF 3 (Profile 1 kept); in its own
   # order: CPF 3.  ds0_ht_01 (CPF: Profile 0) in RPCL goes to Part 1 with Rsiz 1 (Profile 0 kept).
   # rsiz_cinema2k in RPCL with -drop_profile: CPF 1 (no profile); rsiz_cinema2k_ht to Part 1: Rsiz 0.
+  # An optional fifth argument lists bytes the output must not contain.
   function(tc_order_header name input args hex)
     add_test(NAME tc_${name} COMMAND ${CMAKE_COMMAND} -DTRANS=$<TARGET_FILE:open_htj2k_transcode>
              -DINPUT=${input} -DWORK=${_tc_work}/${name} "-DTRANS_ARGS=${args}"
-             "-DHEX=${hex}" -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/transcoder_markers.cmake)
+             "-DHEX=${hex}" "-DNOHEX=${ARGV4}" -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/transcoder_markers.cmake)
     set_tests_properties(tc_${name} PROPERTIES LABELS transcoder)
   endfunction()
   tc_order_header(order_header_profile1 ${CONFORMANCE_DATA_DIR}/p1_04.j2k "-order@@RPCL"
@@ -235,6 +236,29 @@ if(TARGET open_htj2k_transcode)
                   "ff52000c00020001000504044000;ff5900040001")
   tc_order_header(order_header_drop_to_part1 ${_tc_data}/rsiz_cinema2k_ht.j2c "-order@@RPCL@@-drop_profile"
                   "ff5100290000;ff52000c00020001000504040000")
+  # The transcoder says when -drop_profile dropped a profile (rsiz_cinema2k in RPCL, either direction),
+  # and not when it kept one (p1_04, Profile 1) or the order did not change (rsiz_cinema2k in LRCP).
+  function(tc_order_warning name input args regex property)
+    string(REPLACE "@@" ";" _args "${args}")
+    add_test(NAME tc_${name} COMMAND $<TARGET_FILE:open_htj2k_transcode> -i ${input}
+             -o ${CMAKE_CURRENT_BINARY_DIR}/tc_${name}.out ${_args})
+    set_tests_properties(tc_${name} PROPERTIES LABELS transcoder ${property} "${regex}")
+  endfunction()
+  set(_tc_dropped "WARNING: the input's profile \\(Rsiz 0x0003\\) was dropped")
+  tc_order_warning(order_drop_warning ${_tc_data}/rsiz_cinema2k.j2k "-order@@RPCL@@-drop_profile"
+                   "${_tc_dropped}" PASS_REGULAR_EXPRESSION)
+  tc_order_warning(order_drop_warning_ht ${_tc_data}/rsiz_cinema2k_ht.j2c "-order@@RPCL@@-drop_profile"
+                   "${_tc_dropped}" PASS_REGULAR_EXPRESSION)
+  tc_order_warning(order_no_warning_profile1 ${CONFORMANCE_DATA_DIR}/p1_04.j2k "-order@@RPCL@@-drop_profile"
+                   "was dropped" FAIL_REGULAR_EXPRESSION)
+  tc_order_warning(order_no_warning_same ${_tc_data}/rsiz_cinema2k.j2k "-order@@LRCP@@-drop_profile"
+                   "was dropped" FAIL_REGULAR_EXPRESSION)
+  # A COD in a tile-part header takes the order too: marker_coc_tile_cod has a COD in the main header
+  # and in tile 1's header, both LRCP and alike.  In RPCL the decode is that of the input, and no COD
+  # is left in LRCP.
+  tc_add(order_tile_cod INPUT ${_tc_data}/marker_coc_tile_cod.j2c TRANS_ARGS "-order@@RPCL")
+  tc_order_header(order_header_tile_cod ${_tc_data}/marker_coc_tile_cod.j2c "-order@@RPCL"
+                  "ff52000c06020001" "ff52000c06000001")
 
   # JP2 input, JPH output.
   tc_add(file_jp2_to_codestream ENC_IN ${_K} ENC_ARGS "Cmodes=0@@-rate@@1" ENC_EXT jp2)
