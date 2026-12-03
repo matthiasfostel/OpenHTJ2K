@@ -938,18 +938,27 @@ size_t transcode_impl(const uint8_t *in, size_t in_len, std::vector<uint8_t> &ou
     hout.CPF->set_Pcpf(static_cast<uint16_t>(rsiz_in + 1));
     hout.SIZ->set_cap_capability();
   }
-  // A profile (Rsiz bits 0-13 of a Part 1 codestream: digital cinema, broadcast, IMF, Profile 0 or
-  // 1, ...) may require a progression order and tile-parts of its own.  The transcoder knows no
-  // profile's rules, so it changes the order of a codestream that declares one only when asked to
-  // drop the profile: the output then declares none (Rsiz, or the CPF of an HTJ2K output, says
-  // "no restrictions").  Bit 15 (Part 2) is kept; its other bits are Part 2 capabilities, not a
-  // profile.
+  // A profile (Rsiz bits 0-13 of a Part 1 codestream: digital cinema, broadcast, IMF, ...) may
+  // require a progression order and tile-parts of its own.  The transcoder knows no profile's rules,
+  // so it changes the order of a codestream that declares one only when asked to drop the profile:
+  // the output then declares none (Rsiz, or the CPF of an HTJ2K output, says "no restrictions").
+  // Bit 15 (Part 2) is kept; its other bits are Part 2 capabilities, not a profile.
+  //
+  // Profile 0 and Profile 1 (Rsiz 1 and 2, ISO/IEC 15444-1 Table A.45) are not refused: as far as
+  // can be told without that table, they set no progression order.  Their conformance streams use
+  // all five orders; the conformance testing draft (15444-4) tests the five orders for Profile 0;
+  // and the profile checks of Kakadu name no order, only that a Profile 0 codestream has COD/COC in
+  // the main header alone (the order is set there; a Profile 0 input has no tile-part COD) and that
+  // the first progression of its first POC starts from resolution and component 0 (no POC is
+  // written).  Tile size, decomposition levels, code-blocks, precincts and sub-sampling, which they
+  // do restrict, are not changed.  To be confirmed against Table A.45.
   auto profile_of   = [](uint16_t r) { return static_cast<uint16_t>((r & 0x8000) ? 0 : (r & 0x3FFF)); };
+  auto order_free   = [](uint16_t prof) { return prof == 0 || prof == 1 || prof == 2; };
   auto change_order = [&](COD_marker &cod) {
     if (prog_order < 0 || cod.get_progression_order() == prog_order) return;
     const uint16_t prof = to_part1 ? profile_of(hout.SIZ->get_Rsiz())
                                    : profile_of(static_cast<uint16_t>(hout.CPF->get_Pcpf()[0] - 1));
-    if (prof != 0) {
+    if (!order_free(prof)) {
       if (!drop_profile)
         open_htj2k::detail::fail(
             "transcoder: the input declares a profile (Rsiz 0x%04X), which may require a progression "

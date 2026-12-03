@@ -193,36 +193,48 @@ if(TARGET open_htj2k_transcode)
 
   # -order: the progression order of the output.  The decode must be that of the input, in each order,
   # with the layers kept (a stream of the encoder, Rsiz 0, in LRCP with precincts), and from inputs with
-  # POC (p0_15), PPM (p1_05) and an HTJ2K input; those declare a profile, so they need -drop_profile.
+  # POC (p0_15, Profile 0), PPM (p1_05, Profile 1) and an HTJ2K input (CPF: Profile 0), whose profiles
+  # set no order, so they are kept; and from an input with a profile that may (2k digital cinema, Rsiz
+  # 3: rsiz_cinema2k is p0_09 with Rsiz set to 3), with -drop_profile.
   foreach(_o RLCP RPCL PCRL CPRL)
     tc_add(order_${_o} ENC_IN ${_K} ENC_ARGS "Cmodes=0@@Cprecincts={64,64},{32,32}@@-rate@@0.1,0.3,0.6,1.2"
            TRANS_ARGS "-layers@@keep@@-order@@${_o}")
   endforeach()
-  tc_add(order_poc_p0_15 INPUT ${CONFORMANCE_DATA_DIR}/p0_15.j2k TRANS_ARGS "-layers@@keep@@-order@@CPRL@@-drop_profile")
-  tc_add(order_ppm_p1_05 INPUT ${CONFORMANCE_DATA_DIR}/p1_05.j2k TRANS_ARGS "-layers@@keep@@-order@@PCRL@@-drop_profile")
-  tc_add(order_to_part1  INPUT ${CONFORMANCE_DATA_DIR}/ds0_ht_08_b16.j2k TRANS_ARGS "-order@@RPCL@@-drop_profile")
-  # A profile may require an order of its own: refused without -drop_profile, in both directions (p0_01
-  # has Profile 0; ds0_hm_15_b8 carries Profile 0 in its CPF), and -drop_profile alone is an error.
-  tc_add(order_profile_refused INPUT ${CONFORMANCE_DATA_DIR}/p0_01.j2k MODE reject
+  set(_tc_data ${CMAKE_CURRENT_SOURCE_DIR}/tests/data)
+  tc_add(order_poc_p0_15 INPUT ${CONFORMANCE_DATA_DIR}/p0_15.j2k TRANS_ARGS "-layers@@keep@@-order@@CPRL")
+  tc_add(order_ppm_p1_05 INPUT ${CONFORMANCE_DATA_DIR}/p1_05.j2k TRANS_ARGS "-layers@@keep@@-order@@PCRL")
+  tc_add(order_to_part1  INPUT ${CONFORMANCE_DATA_DIR}/ds0_ht_08_b16.j2k TRANS_ARGS "-order@@RPCL")
+  tc_add(order_drop_profile INPUT ${_tc_data}/rsiz_cinema2k.j2k TRANS_ARGS "-order@@RPCL@@-drop_profile")
+  # A profile other than Profile 0 or 1 may require an order of its own: refused without -drop_profile,
+  # in both directions (rsiz_cinema2k_ht is the HTJ2K transcode of rsiz_cinema2k: CPF 4); and
+  # -drop_profile alone is an error.
+  tc_add(order_profile_refused INPUT ${_tc_data}/rsiz_cinema2k.j2k MODE reject
          TRANS_ARGS "-order@@RPCL" PATTERN "declares a profile.*-drop_profile")
-  tc_add(order_profile_refused_ht INPUT ${CONFORMANCE_DATA_DIR}/ds0_hm_15_b8.j2k MODE reject
+  tc_add(order_profile_refused_ht INPUT ${_tc_data}/rsiz_cinema2k_ht.j2c MODE reject
          TRANS_ARGS "-order@@RPCL" PATTERN "declares a profile.*-drop_profile")
   tc_add(order_drop_profile_alone INPUT ${CONFORMANCE_DATA_DIR}/p0_01.j2k MODE reject
          TRANS_ARGS "-drop_profile" PATTERN "goes with -order")
   tc_add(order_bad_value INPUT ${CONFORMANCE_DATA_DIR}/p0_09.j2k MODE reject
          TRANS_ARGS "-order@@PRCL" PATTERN "LRCP, RLCP, RPCL, PCRL or CPRL")
-  # The header: p1_04 (Profile 1, LRCP) in RPCL with -drop_profile has COD order 2 and CPF 1 (no
-  # profile); asked for its own order, LRCP, it keeps CPF 3 (Profile 1).  ds0_ht_01 (CPF Profile 0) in
-  # RPCL goes to Part 1 with Rsiz 0.
+  # The header.  p1_04 (Profile 1, LRCP) in RPCL: COD order 2, CPF 3 (Profile 1 kept); in its own
+  # order: CPF 3.  ds0_ht_01 (CPF: Profile 0) in RPCL goes to Part 1 with Rsiz 1 (Profile 0 kept).
+  # rsiz_cinema2k in RPCL with -drop_profile: CPF 1 (no profile); rsiz_cinema2k_ht to Part 1: Rsiz 0.
   function(tc_order_header name input args hex)
     add_test(NAME tc_${name} COMMAND ${CMAKE_COMMAND} -DTRANS=$<TARGET_FILE:open_htj2k_transcode>
-             -DINPUT=${CONFORMANCE_DATA_DIR}/${input}.j2k -DWORK=${_tc_work}/${name} "-DTRANS_ARGS=${args}"
+             -DINPUT=${input} -DWORK=${_tc_work}/${name} "-DTRANS_ARGS=${args}"
              "-DHEX=${hex}" -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/transcoder_markers.cmake)
     set_tests_properties(tc_${name} PROPERTIES LABELS transcoder)
   endfunction()
-  tc_order_header(order_header_drop p1_04 "-order@@RPCL@@-drop_profile" "ff52000c00020001000304044000;ff5900040001")
-  tc_order_header(order_header_same p1_04 "-order@@LRCP" "ff52000c00000001000304044000;ff5900040003")
-  tc_order_header(order_header_to_part1 ds0_ht_01_b11 "-order@@RPCL@@-drop_profile" "ff5100290000")
+  tc_order_header(order_header_profile1 ${CONFORMANCE_DATA_DIR}/p1_04.j2k "-order@@RPCL"
+                  "ff52000c00020001000304044000;ff5900040003")
+  tc_order_header(order_header_same ${CONFORMANCE_DATA_DIR}/p1_04.j2k "-order@@LRCP"
+                  "ff52000c00000001000304044000;ff5900040003")
+  tc_order_header(order_header_to_part1 ${CONFORMANCE_DATA_DIR}/ds0_ht_01_b11.j2k "-order@@RPCL"
+                  "ff5100290001;ff52001001020001")
+  tc_order_header(order_header_drop ${_tc_data}/rsiz_cinema2k.j2k "-order@@RPCL@@-drop_profile"
+                  "ff52000c00020001000504044000;ff5900040001")
+  tc_order_header(order_header_drop_to_part1 ${_tc_data}/rsiz_cinema2k_ht.j2c "-order@@RPCL@@-drop_profile"
+                  "ff5100290000;ff52000c00020001000504040000")
 
   # JP2 input, JPH output.
   tc_add(file_jp2_to_codestream ENC_IN ${_K} ENC_ARGS "Cmodes=0@@-rate@@1" ENC_EXT jp2)

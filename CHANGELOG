@@ -5,10 +5,12 @@
   the output, in both directions (library: `progression`, a
   `transcode_progression`, in `transcode_options` and
   `transcode_to_part1_options`). The output decodes to
-  the same image in every order. An input that declares a profile (Rsiz, or
-  the CPF of an HTJ2K input) is refused, since a profile may require its own
+  the same image in every order. An input that declares a profile other than
+  Profile 0 or 1 (Rsiz, or the CPF of an HTJ2K input: digital cinema,
+  broadcast, IMF, ...) is refused, since such a profile may require its own
   order, unless `-drop_profile` (library: `drop_profile`) is given; the output
-  then declares no profile. The two option structs have new fields, so code
+  then declares no profile. Profile 0 and 1, which as far as can be told set
+  no order, are kept. The two option structs have new fields, so code
   built against an earlier header must be rebuilt.
 
 ## Fixed

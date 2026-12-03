@@ -65,11 +65,12 @@ open_htj2k_transcode -i <input> -o <output> [options...]
   - The progression order of the output, in the COD of the main header and of
     any tile-part header. By default that of the input's COD. See
     [Progression order](#progression-order).
-  - Refused for an input that declares a profile, unless `-drop_profile` is
-    given.
+  - Refused for an input that declares a profile other than Profile 0 or 1
+    (digital cinema, broadcast, IMF, ...), unless `-drop_profile` is given.
 - `-drop_profile` (with `-order`)
-  - Change the order of an input that declares a profile. The output then
-    declares no profile, and may not meet the requirements of the input's.
+  - Change the order of an input that declares such a profile. The output
+    then declares no profile, and may not meet the requirements of the
+    input's.
 - `-num_threads N`
   - Worker threads for the code-block loop. `0` (default) uses all hardware
     threads, `1` none. The output is identical for every `N`.
@@ -94,8 +95,8 @@ open_htj2k_transcode -i in.j2c -o out.jph -jph_color_space YCC
 # Keep the layers and write them resolution first
 open_htj2k_transcode -i in.j2k -o out.j2c -layers keep -order RPCL
 
-# The same for a file that declares a profile (Profile 0 here): it is dropped
-open_htj2k_transcode -i p0.j2k -o out.j2c -layers keep -order RPCL -drop_profile
+# The same for a file that declares a digital cinema profile: it is dropped
+open_htj2k_transcode -i dci.j2k -o out.j2c -layers keep -order RPCL -drop_profile
 
 # Keep the layers, and go back to Part 1 with the original code-block switches
 open_htj2k_transcode -i in.j2k -o ht.j2c -layers keep
@@ -231,13 +232,32 @@ HTJ2K codestream in the CPF marker segment): Profile 0 or 1, digital cinema,
 broadcast, IMF. Some profiles require an order or tile-parts of their own
 (digital cinema, for instance, CPRL and one tile-part per component). The
 transcoder does not check the rules of each profile, so it refuses to change
-the order of a codestream that declares any profile. With `-drop_profile` it
-changes the order and the output declares no profile (Rsiz 0 for a Part 1
-output, a CPF of 1 for an HTJ2K one; bit 15, Part 2, is kept). The output may
-then not meet the requirements of the input's profile. Asking for the order
-the input already has is not a change: the profile is kept. Of the conformance
-streams, those with Profile 0 or 1 (and the HTJ2K ones made from them) need
-`-drop_profile`.
+the order of a codestream that declares a profile other than Profile 0 or 1.
+With `-drop_profile` it changes the order and the output declares no profile
+(Rsiz 0 for a Part 1 output, a CPF of 1 for an HTJ2K one; bit 15, Part 2, is
+kept). The output may then not meet the requirements of the input's profile.
+Asking for the order the input already has is not a change: the profile is
+kept.
+
+Profile 0 and Profile 1 (Rsiz 1 and 2) are general-purpose restrictions from
+ISO/IEC 15444-1 Amendment 1, now its Table A.45: Profile 0 for low-complexity
+devices, with tiles of at most 128x128, and Profile 1 for most other uses,
+with tiles of at most 1024x1024; both need a resolution level of at most
+128x128. They are kept, with any order, because as far as can be told they set
+no progression order:
+
+- Their conformance streams use all five orders: LRCP, RLCP, PCRL and CPRL
+  under Profile 0; LRCP, RPCL and PCRL under Profile 1.
+- The draft of the conformance testing standard (ISO/IEC 15444-4) tests the
+  five orders, and POC, for Profile 0.
+- The Profile 0 checks of Kakadu that concern the order are that COD and COC
+  appear in the main header only, and that the first progression of the first
+  POC starts from resolution and component 0. `-order` sets the main header's
+  COD (a Profile 0 input has no other COD), and the transcoder writes no POC.
+
+What they do restrict (tile size, decomposition levels, code-block size,
+precincts, sub-sampling, PPM/PPT) the transcoder does not change. Table A.45
+itself, which this rests on, has not been checked.
 
 ## HTJ2K to Part 1
 

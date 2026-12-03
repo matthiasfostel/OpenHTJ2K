@@ -122,10 +122,10 @@ enum class transcode_colour_space {
 };
 
 // The progression order of the output (ISO/IEC 15444-1, B.12).  The values after input are those of
-// the COD marker segment (Sprog).  A codestream that declares a profile (Rsiz bits 0-13, or the CPF
-// marker segment of an HTJ2K input) is refused when the order would change, since a profile may
-// require an order of its own; with drop_profile the order is changed and the output declares no
-// profile.
+// the COD marker segment (Sprog).  A codestream that declares a profile other than Profile 0 or 1
+// (Rsiz bits 0-13, or the CPF marker segment of an HTJ2K input: digital cinema, broadcast, IMF, ...)
+// is refused when the order would change, since such a profile may require an order of its own; with
+// drop_profile the order is changed and the output declares no profile.  Profile 0 and 1 are kept.
 enum class transcode_progression : int32_t {
   input = -1,  // (default) the order of the input's COD
   lrcp  = 0,   // layer, resolution, component, position
