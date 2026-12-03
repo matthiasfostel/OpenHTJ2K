@@ -223,7 +223,10 @@ tile-part header. The packets are the same, in another order, so the output
 decodes to the same image in every order, and to the same image at each
 reduced resolution. PLT and the SOP sequence numbers follow the new order.
 As without `-order`, POC marker segments are not written, and each tile is
-one tile-part.
+one tile-part. In a JP2 or JPH file only the codestream changes: the other
+boxes (colour, resolution, XML, UUID, ...) are kept as they were, and a JPH
+output has its own file type box (brand `jph `), so a profile brand of a JP2
+input's file type box (`J2P0`, `J2P1`) is not carried over.
 
 An order changes little with one quality layer (`-layers merge`, the default
 for a Part 1 input): LRCP and RLCP are then the same order. It matters most

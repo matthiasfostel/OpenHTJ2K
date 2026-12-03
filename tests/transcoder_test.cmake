@@ -253,6 +253,25 @@ if(TARGET open_htj2k_transcode)
                    "was dropped" FAIL_REGULAR_EXPRESSION)
   tc_order_warning(order_no_warning_same ${_tc_data}/rsiz_cinema2k.j2k "-order@@LRCP@@-drop_profile"
                    "was dropped" FAIL_REGULAR_EXPRESSION)
+  # Files: -order in each file case (JP2 to JPH and to a codestream, a codestream to JPH, JPH to a Part 1
+  # codestream); the decode is that of the input.  order_boxes.jp2 is p0_09 in a JP2 file with a colour,
+  # a resolution and an XML box before the codestream and a UUID box after it: in RPCL its JPH output
+  # keeps each of those boxes as it was, around a codestream in RPCL, under a 'jph ' file type box.
+  set(_tc_layers "Cmodes=0@@Cprecincts={64,64},{32,32}@@-rate@@0.1,0.3,0.6,1.2")
+  tc_add(order_file_jp2_to_jph ENC_IN ${_K} ENC_ARGS "${_tc_layers}" ENC_EXT jp2 OUT_EXT jph
+         TRANS_ARGS "-layers@@keep@@-order@@RPCL")
+  tc_add(order_file_jp2_to_codestream ENC_IN ${_K} ENC_ARGS "${_tc_layers}" ENC_EXT jp2
+         TRANS_ARGS "-layers@@keep@@-order@@PCRL")
+  tc_add(order_file_raw_to_jph ENC_IN ${_K} ENC_ARGS "${_tc_layers}" OUT_EXT jph TRANS_ARGS "-order@@CPRL")
+  tc_add(order_file_jph_to_part1 ENC_IN ${_K} ENC_ARGS "Qfactor=80@@Cprecincts={64,64},{32,32}" ENC_EXT jph
+         TRANS_ARGS "-order@@RPCL")
+  tc_add(order_file_boxes INPUT ${_tc_data}/order_boxes.jp2 OUT_EXT jph TRANS_ARGS "-order@@RPCL")
+  add_test(NAME tc_order_file_boxes_header COMMAND ${CMAKE_COMMAND} -DTRANS=$<TARGET_FILE:open_htj2k_transcode>
+           -DINPUT=${_tc_data}/order_boxes.jp2 -DWORK=${_tc_work}/order_file_boxes_header -DOUT_EXT=jph
+           "-DTRANS_ARGS=-order@@RPCL"
+           "-DHEX=00000014667479706a706820000000006a706820;0000000f636f6c720100000000001100;0000001a72657320;00000025786d6c203c6f726465722d746573743e6b6570743c2f6f726465722d746573743e;0000002c75756964000102030405060708090a0b0c0d0e0f;ff52000c00020001000504044000"
+           -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/transcoder_markers.cmake)
+  set_tests_properties(tc_order_file_boxes_header PROPERTIES LABELS transcoder)
   # A COD in a tile-part header takes the order too: marker_coc_tile_cod has a COD in the main header
   # and in tile 1's header, both LRCP and alike.  In RPCL the decode is that of the input, and no COD
   # is left in LRCP.
