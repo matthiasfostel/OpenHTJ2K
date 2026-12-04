@@ -22,6 +22,7 @@ target_sources(open_htj2k
     block_dequant_avx512.cpp
     mq_decoder.cpp
     subband_row_buf.cpp
+    subband_extract.cpp
 )
 
 # clang-18 miscompiles NEON bitstream helper functions when they are inlined.

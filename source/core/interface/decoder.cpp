@@ -56,6 +56,7 @@
 #endif
 #include "coding_units.hpp"
 #include "stream_row_map.hpp"
+#include "subband_extract.hpp"
 #include "ThreadPool.hpp"
 #ifdef _OPENMP
   #include <omp.h>
@@ -169,6 +170,8 @@ class openhtj2k_decoder_impl {
   void invoke_line_based_direct(PlanarOutputDesc *descs, uint16_t nc,
                                 std::vector<uint32_t> &, std::vector<uint32_t> &,
                                 std::vector<uint8_t> &, std::vector<bool> &);
+  void invoke_subbands(const std::function<bool(const subband_codeblock_info &)> &filter,
+                       const std::function<void(const subband_tile &)> &sink, const subband_options &options);
   void enable_single_tile_reuse(bool on);
   void set_row_limit(uint32_t limit) { row_limit_ = limit; }
   void set_row_range(uint32_t row_lo, uint32_t row_hi) {
@@ -1229,6 +1232,75 @@ void openhtj2k_decoder::invoke_line_based_stream(
   this->impl->reset_truncated();
   this->impl->invoke_line_based_stream(std::move(cb), width, height, depth, is_signed);
 }
+
+// EXPERIMENTAL: wavelet-domain decode (subband_access.hpp).
+void openhtj2k_decoder_impl::invoke_subbands(
+    const std::function<bool(const subband_codeblock_info &)> &filter,
+    const std::function<void(const subband_tile &)> &sink, const subband_options &options) {
+  if (!is_parsed) {
+    open_htj2k::detail::fail(
+        "openhtj2k_decoder_impl::parse() shall be called before calling "
+        "openhtj2k_decoder_impl::invoke_subbands().");
+  }
+  require_samples();
+  if (reduce_NL > this->get_max_safe_reduce_NL()) {
+    throw std::runtime_error(
+        "Attempting to access a non-existent resolution level: -reduce exceeds the\n"
+        "maximum safe value for this codestream.");
+  }
+  element_siz numTiles;
+  main_header.get_number_of_tiles(numTiles.x, numTiles.y);
+  if (numTiles.x * numTiles.y > 65535) {
+    open_htj2k::detail::fail("The number of tiles exceeds its allowable maximum (65535).");
+  }
+  std::vector<j2k_tile> tileSet;
+  tileSet.resize(static_cast<size_t>(numTiles.x) * numTiles.y);
+  for (uint16_t i = 0; i < static_cast<uint16_t>(numTiles.x * numTiles.y); ++i) {
+    tileSet[i].dec_init(i, main_header, reduce_NL);
+  }
+  read_tile_parts([&](SOT_marker &sot) {
+    const uint16_t tile_index = sot.get_tile_index();
+    if (tile_index >= tileSet.size()) {
+      open_htj2k::detail::fail("SOT tile index %u is out of range (numTiles=%zu)", tile_index,
+                               tileSet.size());
+    }
+    tileSet[tile_index].add_tile_part(sot, in, main_header);
+  });
+  j2k_tile::check_progression_steps(main_header, tileSet);
+  for (uint32_t t = 0; t < tileSet.size(); ++t) {
+    j2k_tile &tile = tileSet[t];
+    try {
+      tile.line_based_decode = true;
+      install_precinct_filter(tile, static_cast<uint16_t>(t));
+      install_packet_observer(tile, static_cast<uint16_t>(t));
+      tile.report_no_tile_part(!no_tile_part_reported_);
+      tile.create_tile_buf(main_header);
+      note_tile_data(tile);
+      decode_tile_subbands(tile, main_header, static_cast<uint16_t>(t), reduce_NL, filter, sink, options);
+    } catch (std::exception &) {
+      tile.destroy();
+      throw;
+    }
+    tile.destroy();
+  }
+}
+
+void openhtj2k_decoder::invoke_subbands(std::function<bool(const subband_codeblock_info &)> filter,
+                                        std::function<void(const subband_tile &)> sink) {
+  OPENHTJ2K_SINGLE_THREAD_SCOPE(this->impl->single_thread());
+  this->impl->reset_truncated();
+  this->impl->invoke_subbands(filter, sink, subband_options{});
+}
+
+void openhtj2k_decoder::invoke_subbands(std::function<bool(const subband_codeblock_info &)> filter,
+                                        std::function<void(const subband_tile &)> sink,
+                                        const subband_options &options) {
+  OPENHTJ2K_SINGLE_THREAD_SCOPE(this->impl->single_thread());
+  this->impl->reset_truncated();
+  this->impl->invoke_subbands(filter, sink, options);
+}
+
+subband_ht_tables openhtj2k_decoder::ht_tables() { return subband_ht_vlc_tables(); }
 
 void openhtj2k_decoder::invoke_line_based_stream_reuse(
     std::function<void(uint32_t y, int32_t *const *, uint16_t nc)> cb, std::vector<uint32_t> &width,

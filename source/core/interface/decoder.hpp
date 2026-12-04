@@ -32,6 +32,7 @@
 #include <memory>
 #include <vector>
 #include "planar_output_desc.hpp"
+#include "subband_access.hpp"
 // Windows DLL linkage: export while building the library (CMake defines
 // open_htj2k_EXPORTS for its sources), import in code that uses it, and
 // nothing when linking the static library (OHTJ2K_STATIC).
@@ -230,6 +231,19 @@ class openhtj2k_decoder {
   OPENHTJ2K_EXPORT void set_packet_observer(
       std::function<void(uint16_t t, uint16_t c, uint8_t r, uint32_t p_rc,
                          uint16_t layer, uint64_t offset, uint64_t length)> f);
+  // EXPERIMENTAL: wavelet-domain decode (subband_access.hpp).  Decodes the code-blocks of
+  // each tile into dequantized subband planes and calls sink once per tile, without any
+  // inverse DWT, inverse colour transform or DC offset.  filter, when set, is asked about
+  // each code-block with coded data; false leaves it undecoded (its samples are zero).
+  // The resolution reduction given to init() applies.  Call after parse().
+  OPENHTJ2K_EXPORT void invoke_subbands(std::function<bool(const subband_codeblock_info &)> filter,
+                                        std::function<void(const subband_tile &)> sink);
+  // The same, with options (see subband_options; for example deferred HT code-blocks).
+  OPENHTJ2K_EXPORT void invoke_subbands(std::function<bool(const subband_codeblock_info &)> filter,
+                                        std::function<void(const subband_tile &)> sink,
+                                        const subband_options &options);
+  // EXPERIMENTAL: the HT cleanup pass tables, for decoding deferred HT code-blocks.
+  OPENHTJ2K_EXPORT static subband_ht_tables ht_tables();
   OPENHTJ2K_EXPORT void destroy();
   OPENHTJ2K_EXPORT ~openhtj2k_decoder();
 };
