@@ -65,9 +65,15 @@ if(OPENHTJ2K_GPUTEX_VULKAN OR OPENHTJ2K_GPUTEX_WEBGPU)
   target_link_libraries(open_htj2k_gputex PRIVATE ${CMAKE_DL_LIBS})
 
   if(OPENHTJ2K_GPUTEX_VULKAN)
-    set(OPENHTJ2K_VULKAN_INCLUDE_DIR "" CACHE PATH "Directory holding vulkan/vulkan.h")
+    set(OPENHTJ2K_VULKAN_INCLUDE_DIR "" CACHE PATH "Directory holding vulkan/vulkan.h (default: searched)")
     if(NOT EXISTS "${OPENHTJ2K_VULKAN_INCLUDE_DIR}/vulkan/vulkan.h")
-      find_path(OPENHTJ2K_VULKAN_INCLUDE_DIR vulkan/vulkan.h)
+      # find_path skips its search when its result variable is already in the cache (even
+      # empty), so search into a variable of its own.
+      find_path(OPENHTJ2K_GPUTEX_VULKAN_H_DIR vulkan/vulkan.h)
+      if(OPENHTJ2K_GPUTEX_VULKAN_H_DIR)
+        set(OPENHTJ2K_VULKAN_INCLUDE_DIR "${OPENHTJ2K_GPUTEX_VULKAN_H_DIR}" CACHE PATH
+            "Directory holding vulkan/vulkan.h (default: searched)" FORCE)
+      endif()
     endif()
     if(NOT EXISTS "${OPENHTJ2K_VULKAN_INCLUDE_DIR}/vulkan/vulkan.h")
       message(FATAL_ERROR "OPENHTJ2K_GPUTEX_VULKAN needs the Vulkan headers: set OPENHTJ2K_VULKAN_INCLUDE_DIR")
