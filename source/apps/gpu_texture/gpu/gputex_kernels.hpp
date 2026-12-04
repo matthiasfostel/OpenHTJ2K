@@ -15,6 +15,7 @@ KernelCode kernel_coarse_gather();
 KernelCode kernel_coarse_downsample();
 KernelCode kernel_coarse_encode();
 KernelCode kernel_ht_decode();
+KernelCode kernel_ht_decode_small();
 
 }  // namespace gpu
 }  // namespace gputex

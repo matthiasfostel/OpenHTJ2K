@@ -57,17 +57,32 @@ struct HtJob {
 
 static const uint kLanes = 32;
 
-// Workgroup memory (15.4 KB in all):
+// Workgroup memory (15.4 KB in all for any block the standard allows):
 //  - the block's first 4 KB of coded bytes;
 //  - two rows of quad rho bits (bytes: the line-pair above and the current one) and a
 //    row of v_n words, past the last quad zero;
 //  - the per-sample state bytes, (2 QW + 4) x (2 QH + 2) of them, at most 8208 (4 x 1024
 //    samples): bit 0 sigma, 2 pi, 3 ref, 4 scan, as the library's block_states, plus
 //    bit 5 the SigProp sign bit and bit 6 the MagRef bit, applied after the passes.
-static const uint kByteWords  = 1024;
+//
+// ht_decode_small.slang compiles this file again with HT_SMALL for code-blocks of at most
+// 64 x 64 samples (QW, QH <= 32): 7.8 KB, so that twice as many blocks are resident on a
+// compute unit.
+#ifdef HT_SMALL
+static const uint kByteWords  = 768;   // 3 KB
+static const uint kRowBytes   = 40;    // QW + 8
+static const uint kRhoWords   = 20;    // 2 x 40 bytes
+static const uint kVnWords    = 40;    // QW + 8
+static const uint kStateWords = 1122;  // 68 x 66 bytes
+#define HT_ENTRY ht_decode_small
+#else
+static const uint kByteWords  = 1024;  // 4 KB
+static const uint kRowBytes   = 520;   // QW + 8
 static const uint kRhoWords   = 260;   // 2 x 520 bytes
 static const uint kVnWords    = 520;   // QW + 8
 static const uint kStateWords = 2052;  // 8208 bytes
+#define HT_ENTRY ht_decode
+#endif
 groupshared uint g_bytes[kByteWords];
 groupshared uint g_rho[kRhoWords];
 groupshared uint g_vn[kVnWords];
@@ -290,11 +305,11 @@ void st_or(uint i, uint v) {
   if (v != 0u) g_st[i >> 2] |= v << ((i & 3u) * 8u);
 }
 uint rho_get(uint row, uint q) {
-  uint i = row * 520u + q;
+  uint i = row * kRowBytes + q;
   return (g_rho[i >> 2] >> ((i & 3u) * 8u)) & 0xFFu;
 }
 void rho_set(uint row, uint q, uint v) {
-  uint i = row * 520u + q, sh = (i & 3u) * 8u;
+  uint i = row * kRowBytes + q, sh = (i & 3u) * 8u;
   g_rho[i >> 2] = (g_rho[i >> 2] & ~(0xFFu << sh)) | ((v & 0xFFu) << sh);
 }
 
@@ -547,7 +562,7 @@ uint decode_passes(HtJob j, uint sw) {
 
 [shader("compute")]
 [numthreads(32, 1, 1)]
-void ht_decode(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
+void HT_ENTRY(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
   uint n    = gid.x + gid.y * 65535u;  // the job within this dispatch
   uint lane = tid.x;
   if (n >= P.num_jobs) return;  // uniform over the workgroup

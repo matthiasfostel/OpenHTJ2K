@@ -44,11 +44,11 @@ class GpuHtDecoder {
   static_assert(sizeof(Job) == 64, "Job layout");
   void reserve(BufferId &b, size_t &cap, size_t bytes);
   Device &dev_;
-  PipelineId pipe_;
+  PipelineId pipe_, pipe_small_;  // any block; blocks of at most 64 x 64 samples
   BufferId params_ = UINT32_MAX, tables_ = UINT32_MAX, jobs_ = UINT32_MAX, bytes_buf_ = UINT32_MAX;
   BufferId status_ = UINT32_MAX;
   size_t jobs_cap_ = 0, bytes_cap_ = 0, status_cap_ = 0;
-  uint16_t params_slots_ = 0;
+  uint32_t params_slots_ = 0;
   uint32_t pending_      = 0;  // jobs of the last decode() not yet checked
   bool warned_           = false;
   uint64_t blocks_ = 0, bytes_ = 0;
