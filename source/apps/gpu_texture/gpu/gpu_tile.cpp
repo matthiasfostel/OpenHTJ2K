@@ -98,6 +98,13 @@ void GpuTile::upload(const open_htj2k::subband_tile &t, uint16_t nc, bool zero) 
       for (size_t i = 0; i < src.size(); ++i) {
         const PlaneRef &p = src[i];
         if (p.width() <= 0 || p.height() <= 0) continue;
+        if (p.d == nullptr) {
+          // A plane the library did not make (subband_options::skip_unused_planes): zeros.
+          dev_.zero_buffer(
+              cp.buf, size_t{dst[i].offset} * sizeof(float),
+              static_cast<size_t>(p.width()) * static_cast<size_t>(p.height()) * sizeof(float));
+          continue;
+        }
         dev_.write_rows(cp.buf, size_t{dst[i].offset} * sizeof(float), p.d,
                         static_cast<size_t>(p.width()) * sizeof(float),
                         static_cast<size_t>(p.stride) * sizeof(float), static_cast<size_t>(p.height()));

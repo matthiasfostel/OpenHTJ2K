@@ -293,11 +293,18 @@ void decode_tile_subbands(j2k_tile &tile, j2k_main_header &hdr, uint16_t tile_id
         // The block decoders store whole groups of rows and columns (code-block sizes
         // rounded up to 8), so the plane gets that much slack below and to the right.
         const size_t n = static_cast<size_t>(pl.stride) * (round_up(pl.y1 - pl.y0, 8U) + 8U) + 64U;
-        float *data    = static_cast<float *>(aligned_mem_alloc(n * sizeof(float), 32));
-        if (data == nullptr) open_htj2k::detail::fail("out of memory for a subband plane.");
-        std::memset(data, 0, n * sizeof(float));
-        storage.emplace_back(data);
-        pl.data = data;
+        float *data    = nullptr;
+        auto allocate  = [&]() {
+          data = static_cast<float *>(aligned_mem_alloc(n * sizeof(float), 32));
+          if (data == nullptr) open_htj2k::detail::fail("out of memory for a subband plane.");
+          std::memset(data, 0, n * sizeof(float));
+          storage.emplace_back(data);
+        };
+        // Without skip_unused_planes every plane exists; with it, a plane is made when the
+        // first code-block to decode into it turns up.
+        if (!options.skip_unused_planes) allocate();
+        const size_t plane_index = stc.planes.size();
+        pl.data                  = data;
         stc.planes.push_back(pl);
 
         // Code-blocks of this subband, in every precinct.
@@ -348,6 +355,10 @@ void decode_tile_subbands(j2k_tile &tile, j2k_main_header &hdr, uint16_t tile_id
                 out.ht_blocks.push_back(hb);
                 if (!options.also_decode) continue;
               }
+            }
+            if (data == nullptr) {
+              allocate();
+              stc.planes[plane_index].data = data;
             }
             jobs.push_back({block, data + off});
           }

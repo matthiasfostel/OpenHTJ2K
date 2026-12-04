@@ -409,7 +409,8 @@ TextureResult run_gpu_pipeline(const std::vector<uint8_t> &codestream, const Pip
   double sink_ms   = 0;
   size_t accepted  = 0;  // code-blocks of the current tile the library is asked to decode
   open_htj2k::subband_options so;
-  so.defer_ht = opt.gpu_decode;
+  so.defer_ht           = opt.gpu_decode;
+  so.skip_unused_planes = true;  // planes without CPU-decoded blocks are zeroed on the GPU
   dec.invoke_subbands(
       [&](const open_htj2k::subband_codeblock_info &i) {
         ++res.stats.cblk_total;

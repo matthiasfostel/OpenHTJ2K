@@ -131,6 +131,10 @@ struct subband_options {
   // With defer_ht: report the blocks and decode them as well, so that the planes hold the
   // library's result to check another decoder against.
   bool also_decode = false;
+  // Allocate only the planes that the library decodes a code-block into.  The others
+  // (every plane, when every block is deferred) have data == nullptr: their samples are
+  // all zero, or come from the deferred blocks.  Saves allocating and zeroing them.
+  bool skip_unused_planes = false;
 };
 
 // The tables of the HT cleanup pass decoder: the CxtVLC tables of the initial and the
