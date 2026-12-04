@@ -2,12 +2,22 @@
 // All rights reserved.  BSD 3-Clause license (see LICENSE).
 //
 // Stage 2 on the GPU: decoding of HT code-blocks (ISO/IEC 15444-15) straight into the
-// subband planes of the tile buffer.  One invocation decodes one code-block: the cleanup
-// pass (MEL, VLC and MagSgn streams), the SigProp and MagRef refinement passes, and the
-// dequantization.  A port of the library's scalar decoder (ht_block_decoding.cpp:
-// ht_cleanup_step1_nway, ht_cleanup_step2, ht_sigprop_decode, ht_magref_decode and
-// j2k_codeblock::dequantize), operation for operation, so that the output is
-// bit-identical, including on malformed data.  32-bit types only (WebGPU).
+// subband planes of the tile buffer.  The cleanup pass (MEL, VLC and MagSgn streams), the
+// SigProp and MagRef refinement passes, and the dequantization are a port of the
+// library's scalar decoder (ht_block_decoding.cpp: ht_cleanup_step1_nway,
+// ht_cleanup_step2, ht_sigprop_decode, ht_magref_decode and j2k_codeblock::dequantize),
+// operation for operation, so that the output is bit-identical, including on malformed
+// data.  32-bit types only (WebGPU).
+//
+// One workgroup (32 invocations) decodes one code-block.  The passes are serial by
+// nature (each symbol's context depends on the ones before it), so invocation 0 runs
+// them; what makes it fast is where their data lives.  The workgroup first copies the
+// block's bytes into workgroup memory (up to 4 KB; longer blocks read the rest from the
+// storage buffer), and the passes keep their line buffers and per-sample states there
+// too, so the serial chain waits on workgroup memory, not on device memory, and the GPU
+// runs one workgroup per block at once rather than one invocation.  The refinement passes
+// only record their bits in the states; all invocations then apply them and dequantize
+// the block in parallel.
 //
 // The library checks each block's segments before deferring it (subband_ht_block); a
 // quad that would need 128 or more MagSgn bits, which the library refuses, sets bit 0 of
@@ -32,7 +42,7 @@ struct HtJob {
   uint transformation;  // 1 reversible
   uint pLSB_dq;         // 31 - M_b
   float scale;          // lossy dequantization scale
-  uint scratch;         // first word of the block's scratch
+  uint pad0;
   uint pad;
 };
 
@@ -43,15 +53,42 @@ struct HtJob {
 // The tile's planes, as raw words: the refinement passes keep sign-magnitude integers
 // there until the block is dequantized, so no value passes through a float register.
 [[vk::binding(4, 0)]] RWStructuredBuffer<uint> data;  // the component's buffer
-[[vk::binding(5, 0)]] RWStructuredBuffer<uint> scratch;
-[[vk::binding(6, 0)]] RWStructuredBuffer<uint> status;
+[[vk::binding(5, 0)]] RWStructuredBuffer<uint> status;
+
+static const uint kLanes = 32;
+
+// Workgroup memory (15.4 KB in all):
+//  - the block's first 4 KB of coded bytes;
+//  - two rows of quad rho bits (bytes: the line-pair above and the current one) and a
+//    row of v_n words, past the last quad zero;
+//  - the per-sample state bytes, (2 QW + 4) x (2 QH + 2) of them, at most 8208 (4 x 1024
+//    samples): bit 0 sigma, 2 pi, 3 ref, 4 scan, as the library's block_states, plus
+//    bit 5 the SigProp sign bit and bit 6 the MagRef bit, applied after the passes.
+static const uint kByteWords  = 1024;
+static const uint kRhoWords   = 260;   // 2 x 520 bytes
+static const uint kVnWords    = 520;   // QW + 8
+static const uint kStateWords = 2052;  // 8208 bytes
+groupshared uint g_bytes[kByteWords];
+groupshared uint g_rho[kRhoWords];
+groupshared uint g_vn[kVnWords];
+groupshared uint g_st[kStateWords];
+groupshared uint g_flag;  // status of invocation 0's passes
+
+// The block being decoded (per invocation; set before any reader runs).
+static uint g_base;    // its first byte in the bytes buffer
+static uint g_cached;  // its bytes in g_bytes
 
 static const uint T_CXT0  = 0;
 static const uint T_CXT1  = 1024;
 static const uint T_UVLC0 = 2048;
 static const uint T_UVLC1 = 2048 + 320;
 
-uint rd8(uint i) { return (bytes[i >> 2] >> ((i & 3u) * 8u)) & 0xFFu; }
+// Byte i of the block: from workgroup memory, past 4 KB from the bytes buffer.
+uint rd8(uint i) {
+  if (i < g_cached) return (g_bytes[i >> 2] >> ((i & 3u) * 8u)) & 0xFFu;
+  uint a = g_base + i;
+  return (bytes[a >> 2] >> ((a & 3u) * 8u)) & 0xFFu;
+}
 
 // ---------------------------------------------------------------------------------------
 // MEL decoder (MEL_dec): bits from the MSB down, from Dcup + Lcup - Scup on, Scup - 1
@@ -246,9 +283,19 @@ static const uint SH_PI    = 2;
 static const uint SH_REF   = 3;
 static const uint SH_SCAN  = 4;
 
-uint st_get(uint base, uint i) { return (scratch[base + (i >> 2)] >> ((i & 3u) * 8u)) & 0xFFu; }
-void st_or(uint base, uint i, uint v) {
-  if (v != 0u) scratch[base + (i >> 2)] |= v << ((i & 3u) * 8u);
+static const uint SH_SPSIGN = 5;
+static const uint SH_MRBIT  = 6;
+uint st_get(uint i) { return (g_st[i >> 2] >> ((i & 3u) * 8u)) & 0xFFu; }
+void st_or(uint i, uint v) {
+  if (v != 0u) g_st[i >> 2] |= v << ((i & 3u) * 8u);
+}
+uint rho_get(uint row, uint q) {
+  uint i = row * 520u + q;
+  return (g_rho[i >> 2] >> ((i & 3u) * 8u)) & 0xFFu;
+}
+void rho_set(uint row, uint q, uint v) {
+  uint i = row * 520u + q, sh = (i & 3u) * 8u;
+  g_rho[i >> 2] = (g_rho[i >> 2] & ~(0xFFu << sh)) | ((v & 0xFFu) << sh);
 }
 
 uint dequant(HtJob j, uint val) {
@@ -280,16 +327,16 @@ uint ms_sample(inout MagSgn ms, uint inf, uint U_q, uint i, uint pLSB, out uint 
 void put(HtJob j, uint y, uint x, uint val) {
   if (y < j.h && x < j.w) {
     uint o = j.dst + y * j.stride + x;
-    // One pass: the dequantized value.  More: the raw value, refined in place.
+    // One pass: the dequantized value.  More: the raw value, refined after the passes.
     data[o] = j.passes == 1u ? dequant(j, val) : val;
   }
 }
 
-uint calc_mbr(uint sb, uint sw, uint i, uint j, uint cc) {
+uint calc_mbr(uint sw, uint i, uint j, uint cc) {
   uint r0 = i * sw + j, r1 = r0 + sw, r2 = r1 + sw;
-  uint mbr0 = st_get(sb, r0) | st_get(sb, r0 + 1u) | st_get(sb, r0 + 2u);
-  uint mbr1 = st_get(sb, r1) | st_get(sb, r1 + 2u);
-  uint mbr2 = st_get(sb, r2) | st_get(sb, r2 + 1u) | st_get(sb, r2 + 2u);
+  uint mbr0 = st_get(r0) | st_get(r0 + 1u) | st_get(r0 + 2u);
+  uint mbr1 = st_get(r1) | st_get(r1 + 2u);
+  uint mbr2 = st_get(r2) | st_get(r2 + 1u) | st_get(r2 + 2u);
   uint mbr  = mbr0 | mbr1 | (mbr2 & cc);
   mbr |= (mbr0 >> SH_REF) & (mbr0 >> SH_SCAN);
   mbr |= (mbr1 >> SH_REF) & (mbr1 >> SH_SCAN);
@@ -297,45 +344,30 @@ uint calc_mbr(uint sb, uint sw, uint i, uint j, uint cc) {
   return mbr & 1u;
 }
 
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void ht_decode(uint3 id : SV_DispatchThreadID) {
-  if (id.x >= P.num_jobs) return;
-  uint jid = P.first + id.x;
-  HtJob j = jobs[jid];
+// The serial passes, by invocation 0.  Returns the status bits.
+uint decode_passes(HtJob j, uint sw) {
   uint st = 0;
-
   uint QW = (j.w + 1u) / 2u, QH = (j.h + 1u) / 2u;
-  // Scratch: two rows of CxtVLC words (the previous and the current line-pair; zeros
-  // past the last quad), a row of v_n words, then the states.
-  uint lw   = QW + 8u;
-  uint vnb  = j.scratch + 2u * lw;
-  uint sb   = j.scratch + 3u * lw;
-  uint sw   = 2u * QW + 4u;
-  uint nst  = sw * (2u * QH + 2u);
   bool refine = j.passes > 1u;
-  for (uint i = 0; i < 3u * lw; ++i) scratch[j.scratch + i] = 0;
-  if (refine)
-    for (uint i = 0; i < (nst + 3u) / 4u; ++i) scratch[sb + i] = 0;
 
   Mel mel;
-  mel.init(j.data + j.Lcup - j.Scup, j.Scup - 1u);
+  mel.init(j.Lcup - j.Scup, j.Scup - 1u);
   Vlc vlc;
-  vlc.init(j.data, j.Lcup, j.Scup);
+  vlc.init(0u, j.Lcup, j.Scup);
   MagSgn ms;
-  ms.init(j.data, j.Lcup - j.Scup);
+  ms.init(0u, j.Lcup - j.Scup);
   uint U_max = (30u - j.pLSB) + 2u;
 
   int mel_run = mel.get_run();
   for (uint row = 0; row < QH; ++row) {
-    uint prev = j.scratch + ((row + 1u) & 1u) * lw;  // the line-pair above
-    uint cur  = j.scratch + (row & 1u) * lw;
+    uint prev = (row + 1u) & 1u;  // the line-pair above
+    uint cur  = row & 1u;
     uint context;
     if (row == 0u) {
       context = 0;
     } else {
       // w, sw, nw are 0 at the head of a row
-      context = ((scratch[prev] & 0xA0u) << 2) | ((scratch[prev + 1u] & 0x20u) << 4);
+      context = ((rho_get(prev, 0u) & 0xA0u) << 2) | ((rho_get(prev, 1u) & 0x20u) << 4);
     }
     uint prev_v_n = 0;
     for (uint q = 0; q < QW; q += 2u) {
@@ -352,8 +384,8 @@ void ht_decode(uint3 id : SV_DispatchThreadID) {
         context = ((t0 & 0xE0u) << 2) | ((t0 & 0x10u) << 3);
       } else {
         context = ((t0 & 0x40u) << 2) | ((t0 & 0x80u) << 1);
-        context |= (scratch[prev + q] & 0x80u) | ((scratch[prev + q + 1u] & 0xA0u) << 2);
-        context |= (scratch[prev + q + 2u] & 0x20u) << 4;
+        context |= (rho_get(prev, q) & 0x80u) | ((rho_get(prev, q + 1u) & 0xA0u) << 2);
+        context |= (rho_get(prev, q + 2u) & 0x20u) << 4;
       }
       vlc.advance((t0 & 0xFu) >> 1);
 
@@ -369,25 +401,25 @@ void ht_decode(uint3 id : SV_DispatchThreadID) {
         context = ((t1 & 0xE0u) << 2) | ((t1 & 0x10u) << 3);
       } else {
         context = ((t1 & 0x40u) << 2) | ((t1 & 0x80u) << 1);
-        context |= (scratch[prev + q + 1u] & 0x80u) | ((scratch[prev + q + 2u] & 0xA0u) << 2);
-        context |= (scratch[prev + q + 3u] & 0x20u) << 4;
+        context |= (rho_get(prev, q + 1u) & 0x80u) | ((rho_get(prev, q + 2u) & 0xA0u) << 2);
+        context |= (rho_get(prev, q + 3u) & 0x20u) << 4;
       }
       vlc.advance((t1 & 0xFu) >> 1);
-      scratch[cur + q]      = t0;
-      scratch[cur + q + 1u] = t1;
+      rho_set(cur, q, t0 & 0xF0u);
+      rho_set(cur, q + 1u, t1 & 0xF0u);
 
       if (refine) {
         // sigma of the 4 x 2 samples (also past the block's right and bottom edges, as
         // the library writes them)
         uint r0 = (2u * row + 1u) * sw + 1u + 2u * q, r1 = r0 + sw;
-        st_or(sb, r0, (t0 >> 4) & 1u);
-        st_or(sb, r0 + 1u, (t0 >> 6) & 1u);
-        st_or(sb, r0 + 2u, (t1 >> 4) & 1u);
-        st_or(sb, r0 + 3u, (t1 >> 6) & 1u);
-        st_or(sb, r1, (t0 >> 5) & 1u);
-        st_or(sb, r1 + 1u, (t0 >> 7) & 1u);
-        st_or(sb, r1 + 2u, (t1 >> 5) & 1u);
-        st_or(sb, r1 + 3u, (t1 >> 7) & 1u);
+        st_or(r0, (t0 >> 4) & 1u);
+        st_or(r0 + 1u, (t0 >> 6) & 1u);
+        st_or(r0 + 2u, (t1 >> 4) & 1u);
+        st_or(r0 + 3u, (t1 >> 6) & 1u);
+        st_or(r1, (t0 >> 5) & 1u);
+        st_or(r1 + 1u, (t0 >> 7) & 1u);
+        st_or(r1 + 2u, (t1 >> 5) & 1u);
+        st_or(r1 + 3u, (t1 >> 7) & 1u);
       }
 
       uint u_off0 = t0 & 1u, u_off1 = t1 & 1u;
@@ -426,7 +458,7 @@ void ht_decode(uint3 id : SV_DispatchThreadID) {
         if (row > 0u) {
           uint gamma = inf & 0xF0u;
           gamma &= gamma - 0x10u;
-          uint emax = scratch[vnb + qq] | scratch[vnb + qq + 1u];
+          uint emax = g_vn[qq] | g_vn[qq + 1u];
           emax      = firstbithigh(emax | 2u);
           U_q += (gamma != 0u) ? emax : 1u;
         }
@@ -435,10 +467,7 @@ void ht_decode(uint3 id : SV_DispatchThreadID) {
           uint total = 0;
           for (uint i = 0; i < (two_c ? 4u : 2u); ++i)
             if (((inf >> (4u + i)) & 1u) != 0u) total += U_q - ((inf >> (12u + i)) & 1u);
-          if (total >= 128u) {
-            status[jid] = st | 1u;
-            return;
-          }
+          if (total >= 128u) return st | 1u;
           st |= 2u;
           U_q = U_max;
         }
@@ -458,52 +487,42 @@ void ht_decode(uint3 id : SV_DispatchThreadID) {
             put(j, y + 1u, x + 1u, 0u);
           }
         }
-        scratch[vnb + qq] = prev_v_n | v1;
-        prev_v_n          = v3;
+        g_vn[qq] = prev_v_n | v1;
+        prev_v_n = v3;
       }
     }
-    scratch[vnb + QW] = prev_v_n;
+    g_vn[QW] = prev_v_n;
     // zeros past the last quad of the row, for the contexts of the next one
-    scratch[cur + QW]      = 0;
-    scratch[cur + QW + 1u] = 0;
-    scratch[cur + QW + 2u] = 0;
+    rho_set(cur, QW, 0u);
+    rho_set(cur, QW + 1u, 0u);
+    rho_set(cur, QW + 2u, 0u);
   }
 
   if (refine && j.pLSB > 1u) {
-    uint pl  = j.pLSB - 1u;  // the refinement passes code the plane below the cleanup pass
-    uint ref = j.data + j.Lcup;
+    // The refinement passes record their bits in the states; refine() applies them.
     // ---- SigProp: stripes of 4 rows, 4 columns at a time; magnitudes, then signs
     SpDec sp;
-    sp.init(ref, j.Lref);
+    sp.init(j.Lcup, j.Lref);
     for (uint i0 = 0; i0 < j.h; i0 += 4u) {
       uint bh = min(i0 + 4u, j.h);
       for (uint j0 = 0; j0 < j.w; j0 += 4u) {
         uint bw = min(j0 + 4u, j.w);
         for (uint c = j0; c < bw; ++c) {
           for (uint i = i0; i < bh; ++i) {
-            uint cc = (j.causal == 0u || i != bh - 1u) ? 1u : 0u;
-            uint si = (i + 1u) * sw + c + 1u;
-            uint s  = st_get(sb, si);
+            uint cc  = (j.causal == 0u || i != bh - 1u) ? 1u : 0u;
+            uint si  = (i + 1u) * sw + c + 1u;
+            uint s   = st_get(si);
             uint mbr = 0;
-            if (((s >> SH_SIGMA) & 1u) == 0u) mbr = calc_mbr(sb, sw, i, c, cc);
+            if (((s >> SH_SIGMA) & 1u) == 0u) mbr = calc_mbr(sw, i, c, cc);
             uint add = 1u << SH_SCAN;
-            if (mbr != 0u) {
-              uint b = sp.bit();
-              add |= (1u << SH_PI) | (b << SH_REF);
-              if (b != 0u) {
-                uint o  = j.dst + i * j.stride + c;
-                data[o] |= (1u << pl) | (1u << (pl - 1u));
-              }
-            }
-            st_or(sb, si, add);
+            if (mbr != 0u) add |= (1u << SH_PI) | (sp.bit() << SH_REF);
+            st_or(si, add);
           }
         }
         for (uint c = j0; c < bw; ++c) {
           for (uint i = i0; i < bh; ++i) {
-            if (((st_get(sb, (i + 1u) * sw + c + 1u) >> SH_REF) & 1u) != 0u) {
-              uint o  = j.dst + i * j.stride + c;
-              data[o] |= sp.bit() << 31;
-            }
+            uint si = (i + 1u) * sw + c + 1u;
+            if (((st_get(si) >> SH_REF) & 1u) != 0u) st_or(si, sp.bit() << SH_SPSIGN);
           }
         }
       }
@@ -511,27 +530,75 @@ void ht_decode(uint3 id : SV_DispatchThreadID) {
     // ---- MagRef: stripes of 4 rows, column by column
     if (j.passes > 2u) {
       MrDec mr;
-      mr.init(ref, j.Lref);
+      mr.init(j.Lcup, j.Lref);
       for (uint i0 = 0; i0 < j.h; i0 += 4u) {
         uint bh = min(i0 + 4u, j.h);
         for (uint c = 0; c < j.w; ++c) {
           for (uint i = i0; i < bh; ++i) {
-            if ((st_get(sb, (i + 1u) * sw + c + 1u) & 1u) != 0u) {
-              uint b  = mr.bit();
-              uint o  = j.dst + i * j.stride + c;
-              data[o] = (data[o] & ((0xFFFFFFFEu | b) << pl)) | (1u << (pl - 1u));
-            }
+            uint si = (i + 1u) * sw + c + 1u;
+            if ((st_get(si) & 1u) != 0u) st_or(si, mr.bit() << SH_MRBIT);
           }
         }
       }
     }
   }
-  if (refine) {
-    for (uint i = 0; i < j.h; ++i)
-      for (uint c = 0; c < j.w; ++c) {
-        uint o  = j.dst + i * j.stride + c;
-        data[o] = dequant(j, data[o]);
-      }
+  return st;
+}
+
+[shader("compute")]
+[numthreads(32, 1, 1)]
+void ht_decode(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
+  uint n    = gid.x + gid.y * 65535u;  // the job within this dispatch
+  uint lane = tid.x;
+  if (n >= P.num_jobs) return;  // uniform over the workgroup
+  uint jid = P.first + n;
+  HtJob j  = jobs[jid];
+
+  uint QW = (j.w + 1u) / 2u, QH = (j.h + 1u) / 2u;
+  uint sw     = 2u * QW + 4u;
+  uint nst    = sw * (2u * QH + 2u);
+  bool refine = j.passes > 1u;
+
+  // The block's bytes, line buffers and states into workgroup memory.
+  g_base       = j.data;
+  uint nbytes  = j.Lcup + j.Lref;
+  g_cached     = min(nbytes, kByteWords * 4u);
+  uint nwords  = (g_cached + 3u) / 4u;
+  for (uint i = lane; i < nwords; i += kLanes) {
+    // A job's bytes need not start on a word: two words, shifted (the bytes buffer has
+    // padding after the last job).
+    uint a  = j.data + 4u * i;
+    uint w0 = bytes[a >> 2], w1 = bytes[(a >> 2) + 1u];
+    uint sh = (a & 3u) * 8u;
+    g_bytes[i] = sh == 0u ? w0 : ((w0 >> sh) | (w1 << (32u - sh)));
   }
-  status[jid] = st;
+  for (uint i = lane; i < kRhoWords; i += kLanes) g_rho[i] = 0;
+  for (uint i = lane; i < QW + 8u; i += kLanes) g_vn[i] = 0;
+  if (refine)
+    for (uint i = lane; i < (nst + 3u) / 4u; i += kLanes) g_st[i] = 0;
+  GroupMemoryBarrierWithGroupSync();
+
+  if (lane == 0u) g_flag = decode_passes(j, sw);
+  // The cleanup pass's raw values of a refined block, and the flag, for every invocation.
+  AllMemoryBarrierWithGroupSync();
+  uint st = g_flag;
+
+  if (refine && (st & 1u) == 0u) {
+    // Apply the refinement bits and dequantize, a sample per invocation.
+    bool passes_on = j.pLSB > 1u;
+    uint pl        = j.pLSB - 1u;
+    for (uint k = lane; k < j.w * j.h; k += kLanes) {
+      uint i = k / j.w, c = k - i * j.w;
+      uint o = j.dst + i * j.stride + c;
+      uint v = data[o];
+      if (passes_on) {
+        uint s = st_get((i + 1u) * sw + c + 1u);
+        if (((s >> SH_REF) & 1u) != 0u) v |= (1u << pl) | (1u << (pl - 1u)) | (((s >> SH_SPSIGN) & 1u) << 31);
+        if (j.passes > 2u && (s & 1u) != 0u)
+          v = (v & ((0xFFFFFFFEu | ((s >> SH_MRBIT) & 1u)) << pl)) | (1u << (pl - 1u));
+      }
+      data[o] = dequant(j, v);
+    }
+  }
+  if (lane == 0u) status[jid] = st;
 }

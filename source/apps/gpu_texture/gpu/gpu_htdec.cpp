@@ -13,15 +13,13 @@
 namespace gputex {
 namespace gpu {
 
-namespace {
-constexpr uint32_t kGroup = 64;  // numthreads of ht_decode
-}  // namespace
+namespace {}  // namespace
 
 GpuHtDecoder::GpuHtDecoder(Device &dev) : dev_(dev) {
   pipe_ = dev_.create_pipeline(
       kernel_ht_decode(),
       {BindingKind::Uniform, BindingKind::StorageRead, BindingKind::StorageRead, BindingKind::StorageRead,
-       BindingKind::StorageReadWrite, BindingKind::StorageReadWrite, BindingKind::StorageReadWrite});
+       BindingKind::StorageReadWrite, BindingKind::StorageReadWrite});
   // The tables, widened to words: CxtVLC 0 | CxtVLC 1 | UVLC 0 | UVLC 1.
   const open_htj2k::subband_ht_tables t = open_htj2k::openhtj2k_decoder::ht_tables();
   std::vector<uint32_t> w;
@@ -35,7 +33,7 @@ GpuHtDecoder::GpuHtDecoder(Device &dev) : dev_(dev) {
 }
 
 GpuHtDecoder::~GpuHtDecoder() {
-  for (BufferId b : {params_, tables_, jobs_, bytes_buf_, scratch_, status_})
+  for (BufferId b : {params_, tables_, jobs_, bytes_buf_, status_})
     if (b != UINT32_MAX) dev_.destroy_buffer(b);
 }
 
@@ -52,7 +50,6 @@ void GpuHtDecoder::decode(const open_htj2k::subband_tile &t, const GpuTile &tile
   std::vector<Job> jobs;
   jobs.reserve(t.ht_blocks.size());
   std::vector<uint32_t> first(nc + 1u, 0);  // jobs of component c: first[c] .. first[c + 1] - 1
-  size_t scratch_words = 0;
   for (uint16_t c = 0; c < nc; ++c) {
     first[c] = static_cast<uint32_t>(jobs.size());
     for (const open_htj2k::subband_ht_block &b : t.ht_blocks) {
@@ -77,24 +74,21 @@ void GpuHtDecoder::decode(const open_htj2k::subband_tile &t, const GpuTile &tile
       j.transformation = b.transformation;
       j.pLSB_dq        = 31u - b.M_b;
       j.scale          = b.scale;
-      // Scratch (ht_decode.slang): 3 rows of QW + 8 words, and the refinement states.
+      // The kernel's workgroup memory holds the line buffers and states of any code-block
+      // the standard allows (at most 1024 samples wide, 4096 in all).
       const size_t QW = (b.width + 1u) / 2u, QH = (b.height + 1u) / 2u;
-      size_t words = 3 * (QW + 8);
-      if (b.num_ht_passes > 1) words += ((2 * QW + 4) * (2 * QH + 2) + 3) / 4;
-      if (scratch_words > UINT32_MAX - words) throw std::runtime_error("HT decoder scratch exceeds 16 GiB");
-      j.scratch = static_cast<uint32_t>(scratch_words);
-      scratch_words += words;
+      if (QW + 8 > 520 || (2 * QW + 4) * (2 * QH + 2) > 8208)
+        throw std::runtime_error("an HT code-block is larger than the standard allows");
       jobs.push_back(j);
       bytes_ += b.Lcup + b.Lref;
     }
   }
   first[nc] = static_cast<uint32_t>(jobs.size());
   if (jobs.empty()) return;
-  if (jobs.size() > size_t{kGroup} * 65535) throw std::runtime_error("too many HT code-blocks in one tile");
+  if (jobs.size() > size_t{65535} * 65535) throw std::runtime_error("too many HT code-blocks in one tile");
   const size_t nbytes = (t.ht_data.size() + 3) & ~size_t{3};
   reserve(jobs_, jobs_cap_, jobs.size() * sizeof(Job));
   reserve(bytes_buf_, bytes_cap_, nbytes);
-  reserve(scratch_, scratch_cap_, scratch_words * 4);
   reserve(status_, status_cap_, jobs.size() * 4);
   dev_.write_buffer(jobs_, 0, jobs.data(), jobs.size() * sizeof(Job));
   std::vector<uint8_t> padded(t.ht_data);
@@ -120,9 +114,8 @@ void GpuHtDecoder::decode(const open_htj2k::subband_tile &t, const GpuTile &tile
                    {2, bytes_buf_, 0, 0},
                    {3, tables_, 0, 0},
                    {4, tile.data(c), 0, 0},
-                   {5, scratch_, 0, 0},
-                   {6, status_, 0, 0}},
-                  (cn + kGroup - 1) / kGroup, 1, 1);
+                   {5, status_, 0, 0}},
+                  std::min<uint32_t>(cn, 65535), (cn + 65534) / 65535, 1);  // a workgroup per block
   }
   pending_ = n;
   blocks_ += n;

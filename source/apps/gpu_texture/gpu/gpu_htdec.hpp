@@ -4,7 +4,7 @@
 // Stage 2 on the GPU: the tile's HT code-blocks, which the library hands over undecoded
 // (open_htj2k::subband_options::defer_ht), decoded by the ht_decode kernel
 // (shaders/ht_decode.slang) straight into the subband planes of a GpuTile.  One
-// invocation per code-block.  The output is bit-identical to the library's decoder.
+// workgroup per code-block.  The output is bit-identical to the library's decoder.
 #pragma once
 #include <cstdint>
 #include <vector>
@@ -39,15 +39,15 @@ class GpuHtDecoder {
     uint32_t pLSB, passes, causal, transformation;
     uint32_t pLSB_dq;
     float scale;
-    uint32_t scratch, pad;
+    uint32_t pad0, pad;
   };
   static_assert(sizeof(Job) == 64, "Job layout");
   void reserve(BufferId &b, size_t &cap, size_t bytes);
   Device &dev_;
   PipelineId pipe_;
   BufferId params_ = UINT32_MAX, tables_ = UINT32_MAX, jobs_ = UINT32_MAX, bytes_buf_ = UINT32_MAX;
-  BufferId scratch_ = UINT32_MAX, status_ = UINT32_MAX;
-  size_t jobs_cap_ = 0, bytes_cap_ = 0, scratch_cap_ = 0, status_cap_ = 0;
+  BufferId status_ = UINT32_MAX;
+  size_t jobs_cap_ = 0, bytes_cap_ = 0, status_cap_ = 0;
   uint16_t params_slots_ = 0;
   uint32_t pending_      = 0;  // jobs of the last decode() not yet checked
   bool warned_           = false;

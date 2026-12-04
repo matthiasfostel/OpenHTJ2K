@@ -220,7 +220,7 @@ for example) fails with a clear message that suggests smaller tiles or `-reduce`
 | 4: ETC2 in the kernel (`etc2.slang`), wavelet hints | Step 3 done. Individual, differential and planar modes, with the 64-bit block word kept as two 32-bit halves. The hints (flip, planar gating, flat blocks) are computed per block from the subbands in the tile buffer, as on the CPU. Against the CPU: texture PSNR equal within 0.01 dB; identical blocks 100% for 8-bit lossless, 97–99% otherwise. Mesa decodes the GPU-made ETC2 file bit-exactly. |
 | Coarse mips (`coarse.slang`: `coarse_gather`, `coarse_downsample`, `coarse_encode`) | Done. Per tile, the LL bands stage 3 left in the tile buffer are gathered into each coarse mip's float RGB image on the GPU. After the last tile, the mips past the decomposition levels are box-filtered from the one before, and every coarse mip is encoded without hints, as the CPU path does. Against the CPU: mips 3 and smaller 100% identical (including the box-filtered ones); mip 2 differs in at most 1 block of 1536 (float rounding). |
 | End to end: `-gpu` | Done. The HT code-blocks are decoded on the GPU (stage 2, below); the library decodes the rest on the CPU (Part 1 blocks, ROI). Everything else runs on the GPU. All mips' blocks end in one GPU buffer, from which the texture is filled with buffer → texture copies, with no host round trip. Writes KTX/DDS, works with `-compare`, and uploads the texture through buffer → texture copies where the device samples the format (lavapipe: BC1 yes, ETC2 no, like desktop GPUs). Pipeline creation (kernel compilation by the driver) is reported separately. |
-| 2: HT block decoding (`ht_decode.slang`, `ht_decode`) | Done. One invocation per code-block, straight into the tile buffer's subband planes: the cleanup pass (MEL, VLC and MagSgn readers, CxtVLC/UVLC tables in a storage buffer), SigProp, MagRef and dequantization. It is a port of the library's scalar decoder, operation for operation, with 32-bit types only (the 64-bit bit windows are two words). Per-block scratch holds two rows of quad words and a row of v_n words; blocks with refinement passes also get one state byte per sample, and keep sign-magnitude integers in their plane region until they are dequantized. A per-block status word reports a malformed quad (the library refuses it; so does `-gpu`) or a clamped U_q (warning). **Bit-exact** against the library on every HT code-block of every HT conformance stream: 45 streams, about 58,000 blocks and 95 million samples, about 21,000 of the blocks with SigProp and/or MagRef, including the causal mode and 1- to 4096-sample blocks. `-gpu` with and without `-cpu_decode` writes byte-identical textures. |
+| 2: HT block decoding (`ht_decode.slang`, `ht_decode`) | Done. One workgroup of 32 invocations per code-block, straight into the tile buffer's subband planes: the cleanup pass (MEL, VLC and MagSgn readers, CxtVLC/UVLC tables in a storage buffer), SigProp, MagRef and dequantization. It is a port of the library's scalar decoder, operation for operation, with 32-bit types only (the 64-bit bit windows are two words). The passes are serial, so invocation 0 runs them, but from workgroup memory: the workgroup first copies the block's bytes there (up to 4 KB; the rest is read from the storage buffer), and the line buffers (rho bytes, v_n words) and one state byte per sample live there too (15.4 KB in all). The refinement passes only record their bits in the states; then all invocations apply them and dequantize the block. A per-block status word reports a malformed quad (the library refuses it; so does `-gpu`) or a clamped U_q (warning). **Bit-exact** against the library on every HT code-block of every HT conformance stream: 45 streams, about 58,000 blocks and 95 million samples, about 21,000 of the blocks with SigProp and/or MagRef, including the causal mode and 1- to 4096-sample blocks. `-gpu` with and without `-cpu_decode` writes byte-identical textures. |
 
 Notes:
 
@@ -240,10 +240,12 @@ Notes:
   decoder (an `ENABLE_AVX2=OFF` build) bit for bit, but not its AVX2 decoder: the library's
   own SIMD and scalar paths disagree on that malformed block. Valid streams are not
   affected.
-- One invocation per code-block leaves a GPU mostly idle on small images (a 768×512 image
-  has about 300 blocks), and its lanes diverge. A workgroup per block, with the MagSgn
-  step (whose bit offsets are a prefix sum over the quads) spread over its lanes, is the
-  next step if real-GPU timings call for it.
+- The first HT kernel ran one invocation per code-block, with its data in device memory.
+  On an RX 7800 XT that took 31–51 ms for a 2048×2048 image (2,192 blocks): about 35
+  waves for the whole GPU, each one waiting on device memory. Now each block gets a
+  workgroup, with its data in workgroup memory. Spreading the MagSgn step over the lanes
+  (its bit offsets are a prefix sum over a row's quads) is the next step if timings call
+  for it.
 
 ## Timing note
 
