@@ -68,12 +68,23 @@ static const uint kLanes = 32;
 // ht_decode_small.slang compiles this file again with HT_SMALL for code-blocks of at most
 // 64 x 64 samples (QW, QH <= 32): 7.8 KB, so that twice as many blocks are resident on a
 // compute unit.
-#ifdef HT_SMALL
+// ht_decode_cleanup.slang compiles it with HT_SMALL and HT_CLEANUP_ONLY for such blocks
+// with no refinement passes: no states, 3.3 KB.
+#if defined(HT_SMALL) && defined(HT_CLEANUP_ONLY)
+static const uint kByteWords  = 768;  // 3 KB
+static const uint kRowBytes   = 40;   // QW + 8
+static const uint kRhoWords   = 20;   // 2 x 40 bytes
+static const uint kVnWords    = 40;   // QW + 8
+static const uint kStateWords = 1;    // unused
+static const bool kRefine     = false;
+#define HT_ENTRY ht_decode_cleanup
+#elif defined(HT_SMALL)
 static const uint kByteWords  = 768;   // 3 KB
 static const uint kRowBytes   = 40;    // QW + 8
 static const uint kRhoWords   = 20;    // 2 x 40 bytes
 static const uint kVnWords    = 40;    // QW + 8
 static const uint kStateWords = 1122;  // 68 x 66 bytes
+static const bool kRefine     = true;
 #define HT_ENTRY ht_decode_small
 #else
 static const uint kByteWords  = 1024;  // 4 KB
@@ -81,6 +92,7 @@ static const uint kRowBytes   = 520;   // QW + 8
 static const uint kRhoWords   = 260;   // 2 x 520 bytes
 static const uint kVnWords    = 520;   // QW + 8
 static const uint kStateWords = 2052;  // 8208 bytes
+static const bool kRefine     = true;
 #define HT_ENTRY ht_decode
 #endif
 groupshared uint g_bytes[kByteWords];
@@ -363,7 +375,7 @@ uint calc_mbr(uint sw, uint i, uint j, uint cc) {
 uint decode_passes(HtJob j, uint sw) {
   uint st = 0;
   uint QW = (j.w + 1u) / 2u, QH = (j.h + 1u) / 2u;
-  bool refine = j.passes > 1u;
+  bool refine = kRefine && j.passes > 1u;
 
   Mel mel;
   mel.init(j.Lcup - j.Scup, j.Scup - 1u);
@@ -572,7 +584,7 @@ void HT_ENTRY(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
   uint QW = (j.w + 1u) / 2u, QH = (j.h + 1u) / 2u;
   uint sw     = 2u * QW + 4u;
   uint nst    = sw * (2u * QH + 2u);
-  bool refine = j.passes > 1u;
+  bool refine = kRefine && j.passes > 1u;
 
   // The block's bytes, line buffers and states into workgroup memory.
   g_base       = j.data;

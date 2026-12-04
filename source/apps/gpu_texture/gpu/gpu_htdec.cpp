@@ -24,6 +24,10 @@ GpuHtDecoder::GpuHtDecoder(Device &dev) : dev_(dev) {
       kernel_ht_decode_small(),
       {BindingKind::Uniform, BindingKind::StorageRead, BindingKind::StorageRead, BindingKind::StorageRead,
        BindingKind::StorageReadWrite, BindingKind::StorageReadWrite});
+  pipe_cleanup_ = dev_.create_pipeline(
+      kernel_ht_decode_cleanup(),
+      {BindingKind::Uniform, BindingKind::StorageRead, BindingKind::StorageRead, BindingKind::StorageRead,
+       BindingKind::StorageReadWrite, BindingKind::StorageReadWrite});
   // The tables, widened to words: CxtVLC 0 | CxtVLC 1 | UVLC 0 | UVLC 1.
   const open_htj2k::subband_ht_tables t = open_htj2k::openhtj2k_decoder::ht_tables();
   std::vector<uint32_t> w;
@@ -53,17 +57,23 @@ void GpuHtDecoder::decode(const open_htj2k::subband_tile &t, const GpuTile &tile
   if (pending_ != 0) throw std::runtime_error("GpuHtDecoder::check() was not called");
   std::vector<Job> jobs;
   jobs.reserve(t.ht_blocks.size());
-  // Groups g = 2 c + large: the blocks of component c (each component's planes are a
-  // buffer of their own) of at most 64 x 64 samples (the small kernel, with less
-  // workgroup memory), then the larger ones.  Jobs of group g: first[g] .. first[g + 1] - 1.
-  const uint32_t ng = 2u * nc;
+  // Groups g = 3 c + kind: the blocks of component c (each component's planes are a
+  // buffer of their own), by the kernel that decodes them, the one with the least
+  // workgroup memory that can: 0 blocks of at most 64 x 64 samples with the cleanup pass
+  // only, 1 other blocks of at most 64 x 64 samples, 2 larger blocks.  Jobs of group g:
+  // first[g] .. first[g + 1] - 1.
+  auto kind = [](const open_htj2k::subband_ht_block &b) -> uint32_t {
+    if (b.width > 64 || b.height > 64) return 2;
+    return b.num_ht_passes > 1 ? 1u : 0u;
+  };
+  const uint32_t ng = 3u * nc;
   std::vector<uint32_t> first(ng + 1u, 0);
   for (uint32_t g = 0; g < ng; ++g) {
-    const uint16_t c = static_cast<uint16_t>(g / 2u);
+    const uint16_t c = static_cast<uint16_t>(g / 3u);
     first[g]         = static_cast<uint32_t>(jobs.size());
     for (const open_htj2k::subband_ht_block &b : t.ht_blocks) {
       if (b.component != c) continue;
-      if ((b.width <= 64 && b.height <= 64) != (g % 2u == 0)) continue;
+      if (kind(b) != g % 3u) continue;
       const PlaneDesc &d =
           b.resolution == 0 ? tile.ll(b.component, 0) : tile.band(b.component, b.resolution, b.orientation);
       const int32_t bx = static_cast<int32_t>(b.x0), by = static_cast<int32_t>(b.y0);
@@ -112,14 +122,16 @@ void GpuHtDecoder::decode(const open_htj2k::subband_tile &t, const GpuTile &tile
     params_       = dev_.create_buffer(dev_.uniform_alignment() * ng, BufferKind::Uniform);
   }
   for (uint32_t g = 0; g < ng; ++g) {
-    const uint16_t c  = static_cast<uint16_t>(g / 2u);
+    const uint16_t c  = static_cast<uint16_t>(g / 3u);
     const uint32_t cn = first[g + 1u] - first[g];
     if (cn == 0) continue;
     const uint32_t params[4] = {cn, first[g], 0, 0};
     const size_t at          = dev_.uniform_alignment() * g;
     dev_.write_buffer(params_, at, params, sizeof(params));
     dev_.set_stage(GPU_STAGE_HT);
-    dev_.dispatch(g % 2u == 0 ? pipe_small_ : pipe_,
+    dev_.dispatch(g % 3u == 0   ? pipe_cleanup_
+                  : g % 3u == 1 ? pipe_small_
+                                : pipe_,
                   {{0, params_, at, sizeof(params)},
                    {1, jobs_, 0, 0},
                    {2, bytes_buf_, 0, 0},
