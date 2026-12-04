@@ -1,0 +1,20 @@
+// Copyright (c) 2026, the OpenHTJ2K contributors
+// All rights reserved.  BSD 3-Clause license (see LICENSE).
+//
+// The compiled kernels, embedded at build time (embed_kernels.cmake).  One function per
+// kernel entry point of shaders/*.slang.
+#pragma once
+#include "gpu_device.hpp"
+
+namespace gputex {
+namespace gpu {
+
+KernelCode kernel_synth_level();
+KernelCode kernel_fused_region();
+KernelCode kernel_coarse_gather();
+KernelCode kernel_coarse_downsample();
+KernelCode kernel_coarse_encode();
+KernelCode kernel_ht_decode();
+
+}  // namespace gpu
+}  // namespace gputex

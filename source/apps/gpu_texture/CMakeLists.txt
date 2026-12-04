@@ -1,0 +1,99 @@
+cmake_policy(SET CMP0076 NEW)
+target_sources(open_htj2k_gputex
+    PRIVATE
+        main_gputex.cpp
+        wavelet_synth.cpp
+        block_codecs.cpp
+        texture_pipeline.cpp
+        texture_io.cpp
+)
+
+# GPU backends (EXPERIMENTAL).  Kernels are written in Slang (shaders/*.slang) and compiled
+# at build time to SPIR-V (embedded, run by the Vulkan backend), WGSL (embedded, run by the
+# WebGPU backend) and Metal (written next to them, compile-checked for a later backend).
+option(OPENHTJ2K_GPUTEX_VULKAN "open_htj2k_gputex: build the Vulkan compute backend" OFF)
+option(OPENHTJ2K_GPUTEX_WEBGPU "open_htj2k_gputex: build the WebGPU compute backend (Dawn)" OFF)
+if(OPENHTJ2K_GPUTEX_VULKAN OR OPENHTJ2K_GPUTEX_WEBGPU)
+  find_program(OPENHTJ2K_SLANGC slangc DOC "Slang compiler")
+  if(NOT OPENHTJ2K_SLANGC)
+    message(FATAL_ERROR "the GPU backends need the Slang compiler: set OPENHTJ2K_SLANGC")
+  endif()
+
+  # <file>:<entry> of every kernel.
+  set(_gputex_kernels "synth.slang:synth_level" "fused.slang:fused_region" "coarse.slang:coarse_gather"
+                      "coarse.slang:coarse_downsample" "coarse.slang:coarse_encode" "ht_decode.slang:ht_decode")
+  # Shader modules the kernels import.
+  set(_gputex_modules "${CMAKE_CURRENT_SOURCE_DIR}/shaders/bc1.slang" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/etc2.slang")
+  set(_kdir "${CMAKE_CURRENT_BINARY_DIR}/kernels")
+  set(_embed_args "")
+  set(_spv_files "")
+  foreach(_k IN LISTS _gputex_kernels)
+    string(REPLACE ":" ";" _kv "${_k}")
+    list(GET _kv 0 _file)
+    list(GET _kv 1 _entry)
+    set(_in "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${_file}")
+    set(_out "${_kdir}/${_entry}")
+    add_custom_command(
+        OUTPUT "${_out}.spv" "${_out}.metal" "${_out}.wgsl"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${_kdir}"
+        COMMAND ${OPENHTJ2K_SLANGC} "${_in}" -I "${CMAKE_CURRENT_SOURCE_DIR}/shaders" -target spirv -entry ${_entry} -fvk-use-entrypoint-name -o "${_out}.spv"
+        COMMAND ${OPENHTJ2K_SLANGC} "${_in}" -I "${CMAKE_CURRENT_SOURCE_DIR}/shaders" -target metal -entry ${_entry} -o "${_out}.metal"
+        COMMAND ${OPENHTJ2K_SLANGC} "${_in}" -I "${CMAKE_CURRENT_SOURCE_DIR}/shaders" -target wgsl -entry ${_entry} -o "${_out}.wgsl"
+        DEPENDS "${_in}" ${_gputex_modules}
+        COMMENT "Slang: ${_file}:${_entry} -> SPIR-V, Metal, WGSL"
+        VERBATIM)
+    list(APPEND _embed_args "${_entry}=${_out}.spv=${_out}.wgsl")
+    list(APPEND _spv_files "${_out}.spv" "${_out}.metal" "${_out}.wgsl")
+  endforeach()
+  set(_gen "${CMAKE_CURRENT_BINARY_DIR}/gputex_kernels.cpp")
+  string(REPLACE ";" "|" _embed_args "${_embed_args}")
+  add_custom_command(
+      OUTPUT "${_gen}"
+      COMMAND ${CMAKE_COMMAND} "-DOUT=${_gen}" "-DKERNELS=${_embed_args}"
+              -P "${CMAKE_CURRENT_SOURCE_DIR}/embed_kernels.cmake"
+      DEPENDS ${_spv_files} "${CMAKE_CURRENT_SOURCE_DIR}/embed_kernels.cmake"
+      COMMENT "Embedding the kernels"
+      VERBATIM)
+  # The target is defined in the parent directory: generate through a target of this one.
+  add_custom_target(open_htj2k_gputex_kernels DEPENDS "${_gen}")
+  add_dependencies(open_htj2k_gputex open_htj2k_gputex_kernels)
+  set_source_files_properties("${_gen}" TARGET_DIRECTORY open_htj2k_gputex PROPERTIES GENERATED TRUE)
+  target_sources(open_htj2k_gputex PRIVATE gpu/gpu_backends.cpp gpu/gpu_tile.cpp gpu/gpu_htdec.cpp
+                                           gpu/gpu_fused.cpp "${_gen}")
+  target_include_directories(open_htj2k_gputex PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/gpu")
+  target_compile_definitions(open_htj2k_gputex PRIVATE GPUTEX_GPU=1)
+  target_link_libraries(open_htj2k_gputex PRIVATE ${CMAKE_DL_LIBS})
+
+  if(OPENHTJ2K_GPUTEX_VULKAN)
+    set(OPENHTJ2K_VULKAN_INCLUDE_DIR "" CACHE PATH "Directory holding vulkan/vulkan.h")
+    if(NOT EXISTS "${OPENHTJ2K_VULKAN_INCLUDE_DIR}/vulkan/vulkan.h")
+      find_path(OPENHTJ2K_VULKAN_INCLUDE_DIR vulkan/vulkan.h)
+    endif()
+    if(NOT EXISTS "${OPENHTJ2K_VULKAN_INCLUDE_DIR}/vulkan/vulkan.h")
+      message(FATAL_ERROR "OPENHTJ2K_GPUTEX_VULKAN needs the Vulkan headers: set OPENHTJ2K_VULKAN_INCLUDE_DIR")
+    endif()
+    target_sources(open_htj2k_gputex PRIVATE gpu/vk_device.cpp)
+    set_source_files_properties(gpu/vk_device.cpp TARGET_DIRECTORY open_htj2k_gputex PROPERTIES
+                                INCLUDE_DIRECTORIES "${OPENHTJ2K_VULKAN_INCLUDE_DIR}")
+    target_compile_definitions(open_htj2k_gputex PRIVATE GPUTEX_HAVE_VULKAN=1)
+  endif()
+
+  if(OPENHTJ2K_GPUTEX_WEBGPU)
+    # A Dawn binary release (include/dawn/webgpu.h, lib64/libdawn.so), for example
+    # webgpu-dawn-138.0.7204.168 from github.com/shader-slang/webgpu-dawn-binaries.  The
+    # library is loaded at run time ($GPUTEX_DAWN_LIB overrides the configured path).
+    set(OPENHTJ2K_DAWN_DIR "" CACHE PATH "Dawn binary release (include/dawn/webgpu.h, lib64/libdawn.so)")
+    if(NOT EXISTS "${OPENHTJ2K_DAWN_DIR}/include/dawn/webgpu.h")
+      message(FATAL_ERROR "OPENHTJ2K_GPUTEX_WEBGPU needs Dawn: set OPENHTJ2K_DAWN_DIR")
+    endif()
+    set(_dawn_lib "${OPENHTJ2K_DAWN_DIR}/lib64/libdawn.so")
+    if(NOT EXISTS "${_dawn_lib}")
+      set(_dawn_lib "${OPENHTJ2K_DAWN_DIR}/lib/libdawn.so")
+    endif()
+    target_sources(open_htj2k_gputex PRIVATE gpu/wgpu_device.cpp)
+    set_source_files_properties(gpu/wgpu_device.cpp TARGET_DIRECTORY open_htj2k_gputex PROPERTIES
+                                INCLUDE_DIRECTORIES "${OPENHTJ2K_DAWN_DIR}/include"
+                                COMPILE_DEFINITIONS "GPUTEX_DAWN_LIBRARY=\"${_dawn_lib}\"")
+    target_compile_definitions(open_htj2k_gputex PRIVATE GPUTEX_HAVE_WEBGPU=1)
+  endif()
+endif()

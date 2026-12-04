@@ -1,0 +1,104 @@
+// Copyright (c) 2026, the OpenHTJ2K contributors
+// All rights reserved.  BSD 3-Clause license (see LICENSE).
+//
+// Backend-neutral GPU compute interface of the texture pipeline.
+//
+// Deliberately small, so that every backend (Vulkan now; Metal and WebGPU later) maps
+// onto it directly:
+//  - buffers: storage (read or read-write in a kernel) and uniform (kernel parameters);
+//    WebGPU has no push constants, so parameters always travel in a uniform buffer
+//  - compute pipelines built from a compiled kernel (SPIR-V / MSL / WGSL) and a binding
+//    layout: an ordered list of binding slots, all in set / group 0
+//  - dispatches recorded into a batch, executed in order with a full memory barrier
+//    between them, by submit()
+//  - texture formats query and buffer -> texture copies (compressed blocks are always
+//    produced in a buffer first: no aliasing of compressed images)
+// Kernels keep to the WebGPU baseline: 32-bit scalar types, <= 16 KB of workgroup memory,
+// <= 256 invocations per workgroup, at most 8 storage buffers per kernel.
+#pragma once
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace gputex {
+namespace gpu {
+
+enum class BufferKind { Storage, Uniform };
+enum class BindingKind { Uniform, StorageRead, StorageReadWrite };
+enum class BlockFormat { BC1_RGB, ETC2_RGB8 };
+
+using BufferId   = uint32_t;
+using PipelineId = uint32_t;
+using TextureId  = uint32_t;
+
+struct KernelCode {
+  const uint8_t *data = nullptr;  // SPIR-V words for Vulkan
+  size_t size         = 0;        // bytes
+  std::string entry;
+  const char *wgsl = nullptr;  // WGSL source for WebGPU
+  size_t wgsl_size = 0;        // bytes (no terminator)
+  KernelCode()     = default;
+  KernelCode(const uint8_t *data_, size_t size_, std::string entry_, const char *wgsl_, size_t wgsl_size_)
+      : data(data_), size(size_), entry(std::move(entry_)), wgsl(wgsl_), wgsl_size(wgsl_size_) {}
+};
+
+struct Binding {
+  uint32_t slot   = 0;
+  BufferId buffer = 0;
+  size_t offset   = 0;
+  size_t size     = 0;  // 0: to the end of the buffer
+  Binding()       = default;
+  Binding(uint32_t slot_, BufferId buffer_, size_t offset_ = 0, size_t size_ = 0)
+      : slot(slot_), buffer(buffer_), offset(offset_), size(size_) {}
+};
+
+class Device {
+ public:
+  virtual ~Device()                = default;
+  virtual std::string name() const = 0;
+
+  // Offsets of uniform bindings must be multiples of this (256 in WebGPU).
+  virtual size_t uniform_alignment() const = 0;
+  // The largest storage buffer one binding may cover (128 MB in the WebGPU baseline).
+  virtual size_t max_storage_binding() const = 0;
+
+  virtual BufferId create_buffer(size_t bytes, BufferKind kind)                       = 0;
+  virtual void destroy_buffer(BufferId b)                                             = 0;
+  virtual void write_buffer(BufferId b, size_t offset, const void *src, size_t bytes) = 0;
+  virtual void read_buffer(BufferId b, size_t offset, void *dst, size_t bytes)        = 0;
+
+  virtual PipelineId create_pipeline(const KernelCode &code, const std::vector<BindingKind> &layout) = 0;
+
+  // Records a dispatch of groups (x, y, z) into the current batch.
+  virtual void dispatch(PipelineId p, const std::vector<Binding> &bindings, uint32_t gx, uint32_t gy,
+                        uint32_t gz) = 0;
+  // Executes the batch and waits for it.
+  virtual void submit() = 0;
+
+  virtual bool supports(BlockFormat f) const = 0;
+  // A sampled 2-D texture with mips; regions are filled by copy_to_texture.
+  virtual TextureId create_texture(BlockFormat f, uint32_t width, uint32_t height, uint32_t mips) = 0;
+  virtual void destroy_texture(TextureId t)                                                       = 0;
+  // Records a copy of whole 8-byte blocks, row-major, from a buffer into a mip level.
+  virtual void copy_to_texture(BufferId src, size_t offset, TextureId dst, uint32_t mip) = 0;
+};
+
+// The first Vulkan device with a compute queue (a discrete GPU if there is one).
+// Returns null and sets error if Vulkan is not available.
+std::unique_ptr<Device> create_vulkan_device(std::string &error);
+// A WebGPU device through Dawn's native library (loaded at run time: $GPUTEX_DAWN_LIB, else
+// the path the build was configured with, else libdawn.so).  Baseline WebGPU limits; BC and
+// ETC2 texture compression are enabled where the adapter has them.  Returns null and sets
+// error if Dawn or an adapter is not available.
+std::unique_ptr<Device> create_webgpu_device(std::string &error);
+// The backends this build has, in order of preference ("vulkan", "webgpu").
+std::vector<std::string> device_backends();
+// A device of the named backend (empty: the first of device_backends()).  Returns null and
+// sets error if that backend is not built in or has no device.
+std::unique_ptr<Device> create_device(const std::string &backend, std::string &error);
+
+}  // namespace gpu
+}  // namespace gputex

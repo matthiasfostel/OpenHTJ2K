@@ -1,0 +1,105 @@
+// Copyright (c) 2026, the OpenHTJ2K contributors
+// All rights reserved.  BSD 3-Clause license (see LICENSE).
+//
+// The JPEG 2000 -> GPU texture pipeline (CPU reference implementation).
+//
+//   stage 1  plan:    choose the code-blocks to decode (chroma detail of the finest level
+//                     only where its coded bytes say it carries real detail)
+//   stage 2  decode:  code-blocks -> dequantized subband planes (library, invoke_subbands)
+//   stage 3  coarse:  full-plane synthesis of the coarse levels; mips 2.. from the LL bands
+//   stage 4  fused:   per 32x32 region, the last two luma levels synthesized with a halo,
+//                     chroma from LL1 (or synthesized where its detail was decoded), and
+//                     the blocks of mips 0 and 1 encoded straight away
+//
+// No full-resolution RGB image is ever formed (except on request, for evaluation).
+#pragma once
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "block_codecs.hpp"
+#include "subband_access.hpp"
+
+namespace gputex {
+
+enum class TexFormat { BC1, ETC2 };
+enum class ChromaDetail { Skip, Auto, Full };
+enum class ChromaUpsample { Nearest, Synth };
+
+struct PipelineOptions {
+  TexFormat format               = TexFormat::BC1;
+  ChromaDetail chroma_detail     = ChromaDetail::Auto;
+  ChromaUpsample chroma_upsample = ChromaUpsample::Synth;
+  // Auto: decode a finest-level chroma code-block when it holds more coded bits than
+  // this per coefficient.
+  float chroma_bits_per_coef = 0.5f;
+  bool guided                = true;  // guided encoders (false: reference encoders)
+  bool use_hints             = true;  // wavelet hints for the guided encoders
+  float flat_threshold       = 1.0f;  // hint energy below which a block is flat (8-bit units)
+  EncodeOptions enc;
+  bool mips           = true;
+  uint8_t reduce      = 0;
+  uint32_t threads    = 1;
+  bool capture_pixels = false;  // keep mip 0's pre-encode pixels (evaluation only)
+  bool gpu_decode     = true;   // GPU path: decode the HT code-blocks on the GPU (stage 2)
+};
+
+// A float RGB image (0..255), for the small coarse mips.
+struct RgbImage {
+  uint32_t w = 0, h = 0;
+  std::vector<float> d;
+  void init(uint32_t aw, uint32_t ah) {
+    w = aw;
+    h = ah;
+    d.assign(static_cast<size_t>(w) * h * 3, 0.0f);
+  }
+  float *px(uint32_t x, uint32_t y) { return &d[(static_cast<size_t>(y) * w + x) * 3]; }
+  const float *px(uint32_t x, uint32_t y) const { return &d[(static_cast<size_t>(y) * w + x) * 3]; }
+};
+
+struct MipLevel {
+  uint32_t width = 0, height = 0;
+  std::vector<uint8_t> blocks;  // 8 bytes per 4x4 block, row-major
+};
+
+struct PipelineStats {
+  double t_decode_ms = 0, t_coarse_ms = 0, t_fused_ms = 0, t_deferred_ms = 0, t_total_ms = 0;
+  double t_setup_ms   = 0;  // GPU path: pipeline creation (kernel compilation by the driver)
+  uint64_t cblk_total = 0, cblk_decoded = 0, cblk_bytes_total = 0, cblk_bytes_decoded = 0;
+  uint64_t chroma_fine_cblk = 0, chroma_fine_cblk_decoded = 0;
+  uint64_t regions = 0, regions_chroma_synth = 0;
+  uint64_t blocks_mip0 = 0, blocks_flat = 0;
+  uint64_t gpu_cblk_decoded = 0, gpu_cblk_bytes = 0;  // GPU path: HT code-blocks decoded there
+};
+
+struct TextureResult {
+  uint32_t width = 0, height = 0;
+  std::vector<MipLevel> mips;
+  PipelineStats stats;
+  std::vector<float> mip0_rgb;  // capture_pixels: width * height * 3, 0..255
+  std::vector<float> mip1_rgb;  // capture_pixels: mip 1, likewise
+  bool uploaded = false;        // GPU path: also uploaded to a GPU texture
+};
+
+TextureResult run_pipeline(const std::vector<uint8_t> &codestream, const PipelineOptions &opt);
+
+// Encodes mips 2.. of res from deferred[k] (the images made from the LL bands, k <= nl);
+// mips past nl are box-filtered from the one before.
+void encode_coarse_mips(std::vector<RgbImage> &deferred, uint32_t nl, const PipelineOptions &opt,
+                        TextureResult &res);
+
+// Stage 1, the code-block plan: whether to decode a code-block.  ycc: the image uses the
+// colour transform; nl: the finest resolution decoded.
+bool plan_codeblock(const PipelineOptions &opt, bool ycc, uint8_t nl,
+                    const open_htj2k::subband_codeblock_info &i);
+
+// Reference path for comparisons: encodes an 8-bit RGB image with the reference encoders,
+// including a box-filtered mip chain when mips is set.
+TextureResult encode_rgb_reference(const std::vector<uint8_t> &rgb, uint32_t w, uint32_t h, TexFormat f,
+                                   bool mips);
+
+// Decodes mip 0 of a texture to 8-bit RGB.
+std::vector<uint8_t> decode_texture(const MipLevel &m, TexFormat f);
+
+}  // namespace gputex

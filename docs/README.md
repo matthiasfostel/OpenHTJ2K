@@ -13,6 +13,10 @@
   (experimental), which converts a Part 1 file to HTJ2K, and HTJ2K to Part 1,
   in the coefficient domain. Covers its options, what it keeps and changes,
   size, memory and limits, and the library functions.
+- [**gpu_texture.md**](gpu_texture.md): `open_htj2k_gputex` (experimental),
+  which makes BC1 / ETC2 GPU textures straight from the wavelet coefficients,
+  and the subband access entry point (`invoke_subbands`) it is built on.
+  Covers the pipeline, measured quality and limits.
 - [**qfactor.md**](qfactor.md): the `Qfactor` quality setting.
   - How it sets the step sizes.
   - Flat weights for non-visual data (`Qweights=flat`).

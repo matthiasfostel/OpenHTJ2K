@@ -431,6 +431,12 @@ if(OPENHTJ2K_BUILD_APPS)
   target_link_libraries(open_htj2k_transcode PUBLIC open_htj2k PRIVATE openhtj2k_internal)
 
   # Estimates the Qfactor used at encode time from a J2C codestream's QCD/QCC.
+  # GPU texture pipeline (EXPERIMENTAL): JPEG 2000 -> BC1 / ETC2 from the wavelet domain
+  add_executable(open_htj2k_gputex)
+  target_include_directories(open_htj2k_gputex PUBLIC source/core/interface)
+  add_subdirectory(source/apps/gpu_texture)
+  target_link_libraries(open_htj2k_gputex PUBLIC open_htj2k PRIVATE openhtj2k_internal)
+
   add_executable(estimate_qfactor)
   add_subdirectory(source/apps/estimate_qfactor)
 
@@ -607,6 +613,7 @@ if(_ohtj2k_build_tests)
   include(${CMAKE_CURRENT_SOURCE_DIR}/tests/col_range_validation.cmake)
   include(${CMAKE_CURRENT_SOURCE_DIR}/tests/stream_rows.cmake)
   include(${CMAKE_CURRENT_SOURCE_DIR}/tests/reuse_switch.cmake)
+  include(${CMAKE_CURRENT_SOURCE_DIR}/tests/gpu_texture.cmake)
   include(${CMAKE_CURRENT_SOURCE_DIR}/tests/concurrency.cmake)
   include(${CMAKE_CURRENT_SOURCE_DIR}/tests/library_messages.cmake)
   include(${CMAKE_CURRENT_SOURCE_DIR}/tests/marker_semantics.cmake)

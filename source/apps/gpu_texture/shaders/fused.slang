@@ -1,0 +1,477 @@
+// Copyright (c) 2026, the OpenHTJ2K contributors
+// All rights reserved.  BSD 3-Clause license (see LICENSE).
+//
+// Stage 4 of the texture pipeline: one workgroup per 32 x 32 region of the finest
+// resolution of a tile.  The GPU counterpart of the fused-region loop of
+// texture_pipeline.cpp (Pipeline::tile, stage 4):
+//   - luma-like components (Y, or each of R, G, B, or grey): the last two synthesis levels
+//     with a halo, from the full LL plane two levels down (stage 3) - the intermediate
+//     half-resolution window gives mip 1 as well;
+//   - chroma components: one synthesis level from the full LL plane one level down;
+//   - the region's pixels of mips 0 and 1 kept in workgroup memory as fp16 pairs.
+// Output: the BC1 or ETC2 blocks of mips 0 and 1 (one invocation per 4x4 block: 64 for mip 0, 16
+// for mip 1), and on request the RGB pixels of mips 0 and 1 as debug images.
+//
+// Workgroup memory (WebGPU baseline: 16 KB): SW 2112 floats (synthesis scratch: extended
+// window <= 40 x 40, half-resolution window <= 22 x 22) + PX 1920 words (pixels: 3 x
+// 32 x 32 + 3 x 16 x 16 fp16 values) = 16128 bytes.  256 invocations.
+
+struct PlaneDesc {
+  uint offset;
+  int x0, y0, x1, y1;
+  uint stride;
+  uint buf;  // which component buffer (data0, data1, data2) holds the plane
+  uint pad1;
+};
+
+struct CompParams {
+  PlaneDesc llsrc;    // luma-like: LL of resolution nl - 2; chroma: LL of nl - 1
+  PlaneDesc b1[3];    // HL, LH, HH of resolution nl - 1 (luma-like only)
+  PlaneDesc b0[3];    // HL, LH, HH of resolution nl
+  float unit;         // coefficient -> 8-bit sample scale
+  float dc8;          // DC offset on the 8-bit scale
+  float g1;           // gain of the LL band of resolution nl - 1 (ll_gain)
+  uint luma_like;
+  float u8;           // sample -> 8-bit scale (for the RCT, which works on integer samples)
+  float gl0, gl1;     // hints: gains of the LL bands they read for mips 0 and 1
+  uint pad0;
+  PlaneDesc b2[3];    // hints: HL, LH, HH of resolution nl - 2 (mip 1, luma-like)
+  PlaneDesc llk1;     // hints for mip 1: luma-like LL of nl - 3; chroma LL of nl - 2
+};
+
+struct FusedParams {
+  CompParams comp[3];
+  int U0, U1, V0, V1;          // resolution nl of the tile (absolute)
+  int R1u0, R1u1, R1v0, R1v1;  // resolution nl - 1 of the tile
+  int ox0, oy0, ox1, oy1;      // texture origins (absolute coordinates of texel 0) of mips 0 and 1
+  uint w0, h0, w1, h1;         // sizes of mips 0 and 1
+  uint nc, ycc, transformation, pad0;
+  uint out0, out1, pad1, pad2;  // float offsets of the mip 0 and mip 1 debug images
+  uint flags;                   // 1: debug images, 2: blocks, 4: reference encoder, 8: ETC2 (else BC1),
+                                // 16: wavelet hints, 32: ETC2 luma fit, 64: ETC2 both flips
+  uint bw0, bw1;                // blocks per row of mips 0 and 1
+  uint refine;                  // least-squares refinements of the guided encoder
+  uint blk0, blk1, pad3, pad4;  // word offsets of the mip 0 and mip 1 blocks
+  float flat_thr, planar_energy;
+  uint nl, pad5;
+};
+
+[[vk::binding(0, 0)]] ConstantBuffer<FusedParams> P;
+// The tile's planes: one buffer per component (WebGPU caps the size of one binding;
+// 128 MB in the baseline).
+[[vk::binding(1, 0)]] StructuredBuffer<float> data0;
+[[vk::binding(2, 0)]] StructuredBuffer<float> data1;
+[[vk::binding(3, 0)]] StructuredBuffer<float> data2;
+[[vk::binding(4, 0)]] RWStructuredBuffer<float> outbuf;
+[[vk::binding(5, 0)]] RWStructuredBuffer<uint> blocks;
+
+import bc1;
+import etc2;
+
+static const int REGION = 32;
+static const int EXTMAX = 1600;  // (32 + 2 * 4)^2
+static const int W1BASE = 1600;  // half-resolution window, <= 22 x 22 (512 floats)
+static const int PXHALF = 1536;  // start of the mip 1 pixels in PX
+groupshared float SW[2112];
+groupshared uint PX[1920];
+
+static const float kAlpha = -1.586134342059924;
+static const float kBeta  = -0.052980118572961;
+static const float kGamma = 0.882911075530934;
+static const float kDelta = 0.443506852043971;
+
+int pse(int i, int i0, int i1) {
+  int n = i1 - i0;
+  if (n <= 1) return i0;
+  int period = 2 * (n - 1);
+  int k      = (i - i0) % period;
+  if (k < 0) k += period;
+  return (k < n) ? i0 + k : i0 + period - k;
+}
+
+float fetch(PlaneDesc b, int x, int y) {
+  uint i = b.offset + uint(y - b.y0) * b.stride + uint(x - b.x0);
+  if (b.buf == 0u) return data0[i];
+  if (b.buf == 1u) return data1[i];
+  return data2[i];
+}
+
+int margin() { return P.transformation == 0 ? 4 : 2; }
+
+// Range [l0, l1) of LL samples read to synthesize [w0, w1) of a resolution [u0, u1).
+void ll_range(int u0, int u1, int w0, int w1, out int l0, out int l1) {
+  int m  = (u1 - u0 > 1) ? margin() : 0;
+  int lo = 0x7fffffff, hi = -0x7fffffff;
+  for (int i = w0 - m; i < w1 + m; ++i) {
+    int j = pse(i, u0, u1);
+    if ((j & 1) != 0) continue;
+    lo = min(lo, j >> 1);
+    hi = max(hi, j >> 1);
+  }
+  l0 = lo;
+  l1 = hi + 1;
+}
+
+void lift_step(int nlines, int n, int W, int first, int par, float c, uint mode, bool along_x, uint tid) {
+  for (int idx = int(tid); idx < nlines * n; idx += 256) {
+    int line = idx / n;
+    int p    = idx - line * n;
+    if (p < 1 || p >= n - 1) continue;
+    if (((first + p) & 1) != par) continue;
+    int at   = along_x ? line * W + p : p * W + line;
+    int step = along_x ? 1 : W;
+    float a  = SW[at - step];
+    float b  = SW[at + step];
+    float x  = SW[at];
+    if (mode == 0)
+      x = x - c * (a + b);
+    else if (mode == 1)
+      x = x - floor((a + b + 2.0) * 0.25);
+    else
+      x = x + floor((a + b) * 0.5);
+    SW[at] = x;
+  }
+  GroupMemoryBarrierWithGroupSync();
+}
+
+void lift_all(int nlines, int n, int W, int first, bool along_x, uint tid) {
+  if (P.transformation == 0) {
+    lift_step(nlines, n, W, first, 0, kDelta, 0, along_x, tid);
+    lift_step(nlines, n, W, first, 1, kGamma, 0, along_x, tid);
+    lift_step(nlines, n, W, first, 0, kBeta, 0, along_x, tid);
+    lift_step(nlines, n, W, first, 1, kAlpha, 0, along_x, tid);
+  } else {
+    lift_step(nlines, n, W, first, 0, 0.0, 1, along_x, tid);
+    lift_step(nlines, n, W, first, 1, 0.0, 2, along_x, tid);
+  }
+}
+
+// The half-resolution window held in SW[W1BASE...] (an LL source for the last level).
+struct Window {
+  int x0, y0, w;
+};
+
+// Synthesizes window [wx0, wx1) x [wy0, wy1) of a resolution [u0, u1) x [v0, v1) into
+// SW[0 ...] (extended: (wx1 - wx0 + 2 mx) wide, my rows above).  The LL source is the
+// window in SW[W1BASE ...] when ll_shared, else the plane ll.
+void synth(int u0, int u1, int v0, int v1, int wx0, int wx1, int wy0, int wy1, bool ll_shared, Window lw,
+           PlaneDesc ll, PlaneDesc hl, PlaneDesc lh, PlaneDesc hh, uint tid, out int W, out int mx,
+           out int my) {
+  bool xs = (u1 - u0) == 1;
+  bool ys = (v1 - v0) == 1;
+  mx      = xs ? 0 : margin();
+  my      = ys ? 0 : margin();
+  W       = (wx1 - wx0) + 2 * mx;
+  int H   = (wy1 - wy0) + 2 * my;
+  for (int idx = int(tid); idx < W * H; idx += 256) {
+    int k  = idx / W;
+    int q  = idx - k * W;
+    int yy = pse(wy0 - my + k, v0, v1);
+    int xx = pse(wx0 - mx + q, u0, u1);
+    int bx = xx >> 1, by = yy >> 1;
+    float v;
+    if ((yy & 1) == 0) {
+      if ((xx & 1) == 0)
+        v = ll_shared ? SW[W1BASE + (by - lw.y0) * lw.w + (bx - lw.x0)] : fetch(ll, bx, by);
+      else
+        v = fetch(hl, bx, by);
+    } else {
+      v = ((xx & 1) == 0) ? fetch(lh, bx, by) : fetch(hh, bx, by);
+    }
+    SW[idx] = v;
+  }
+  GroupMemoryBarrierWithGroupSync();
+  if (!xs) {
+    lift_all(H, W, W, wx0 - mx, true, tid);
+  } else if ((u0 & 1) != 0 && P.transformation == 1) {
+    for (int idx = int(tid); idx < W * H; idx += 256) SW[idx] *= 0.5;
+    GroupMemoryBarrierWithGroupSync();
+  }
+  if (!ys) {
+    lift_all(W, H, W, wy0 - my, false, tid);
+  } else if ((v0 & 1) != 0 && P.transformation == 1) {
+    for (int idx = int(tid); idx < W * H; idx += 256) SW[idx] = floor(SW[idx] * 0.5);
+    GroupMemoryBarrierWithGroupSync();
+  }
+}
+
+uint pack2(float a, float b) { return f32tof16(a) | (f32tof16(b) << 16); }
+float unpack_at(uint base, int i) {
+  uint w = PX[base + uint(i >> 1)];
+  return f16tof32((i & 1) != 0 ? (w >> 16) : (w & 0xffff));
+}
+
+// Component values (8-bit scale, DC-free) -> RGB on the 0..255 scale.
+float3 to_rgb(float3 v) {
+  if (P.nc == 1) {
+    float s = v.x + P.comp[0].dc8;
+    return float3(s, s, s);
+  }
+  float a = v.x, b = v.y, c = v.z;
+  if (P.ycc != 0) {
+    if (P.transformation == 1) {
+      // The RCT on integer samples: the fp16 values, rescaled, round back to them
+      // exactly (|error| < 0.5 sample for bit depths up to 16).
+      float Y  = round(a / P.comp[0].u8);
+      float Cb = round(b / P.comp[1].u8);
+      float Cr = round(c / P.comp[2].u8);
+      float G  = Y - floor((Cb + Cr) * 0.25);
+      a        = (Cr + G) * P.comp[0].u8;
+      b        = G * P.comp[1].u8;
+      c        = (Cb + G) * P.comp[2].u8;
+    } else {
+      float Y = a, Cb = b, Cr = c;
+      a = Y + 1.402 * Cr;
+      b = Y - 0.714136286 * Cr - 0.344136286 * Cb;
+      c = Y + 1.772 * Cb;
+    }
+  }
+  return float3(a + P.comp[0].dc8, b + P.comp[1].dc8, c + P.comp[2].dc8);
+}
+
+// Wavelet hints of a block (the GPU counterpart of Pipeline::hints): mean absolute luma
+// detail per orientation over the block's footprint at its two finest levels, the largest
+// LL step around it two levels down, and the spread of chroma one level down.
+struct Hints {
+  bool valid;
+  bool flat;
+  float e_hl, e_lh, e_hh, ll_step, e_chroma;
+};
+
+float mean_abs(PlaneDesc b, int x0, int x1, int y0, int y1) {
+  x0 = max(x0, b.x0);
+  y0 = max(y0, b.y0);
+  x1 = min(x1, b.x1);
+  y1 = min(y1, b.y1);
+  if (x0 >= x1 || y0 >= y1) return 0.0;
+  float s = 0.0;
+  for (int y = y0; y < y1; ++y)
+    for (int x = x0; x < x1; ++x) s += abs(fetch(b, x, y));
+  return s / float((x1 - x0) * (y1 - y0));
+}
+
+float fetch_clamped(PlaneDesc b, int x, int y) { return fetch(b, clamp(x, b.x0, b.x1 - 1), clamp(y, b.y0, b.y1 - 1)); }
+
+// k: 0 for mip 0, 1 for mip 1; (ax, ay): the block's top-left pixel at resolution nl - k.
+Hints hints(int k, int ax, int ay) {
+  Hints h = { false, false, 0.0, 0.0, 0.0, 0.0, 0.0 };
+  if ((P.flags & 16) == 0) return h;
+  if (int(P.nl) - k - 2 < 0) return h;  // the LL band two levels down does not exist
+  h.valid = true;
+  for (uint c = 0; c < P.nc; ++c) {
+    CompParams cp = P.comp[c];
+    if (cp.luma_like != 0) {
+      int fx0 = (ax >> 1) - 1, fx1 = ((ax + 4) >> 1) + 1, fy0 = (ay >> 1) - 1, fy1 = ((ay + 4) >> 1) + 1;
+      int gx0 = (ax >> 2) - 1, gx1 = (ax >> 2) + 2, gy0 = (ay >> 2) - 1, gy1 = (ay >> 2) + 2;
+      PlaneDesc f0 = k == 0 ? cp.b0[0] : cp.b1[0], f1 = k == 0 ? cp.b0[1] : cp.b1[1], f2 = k == 0 ? cp.b0[2] : cp.b1[2];
+      PlaneDesc g0 = k == 0 ? cp.b1[0] : cp.b2[0], g1 = k == 0 ? cp.b1[1] : cp.b2[1], g2 = k == 0 ? cp.b1[2] : cp.b2[2];
+      h.e_hl += 0.5 * cp.unit * (mean_abs(f0, fx0, fx1, fy0, fy1) + mean_abs(g0, gx0, gx1, gy0, gy1));
+      h.e_lh += 0.5 * cp.unit * (mean_abs(f1, fx0, fx1, fy0, fy1) + mean_abs(g1, gx0, gx1, gy0, gy1));
+      h.e_hh += 0.5 * cp.unit * (mean_abs(f2, fx0, fx1, fy0, fy1) + mean_abs(g2, gx0, gx1, gy0, gy1));
+      PlaneDesc L = k == 0 ? cp.llsrc : cp.llk1;
+      float gl    = k == 0 ? cp.gl0 : cp.gl1;
+      int lx = clamp(ax >> 2, L.x0, L.x1 - 1), ly = clamp(ay >> 2, L.y0, L.y1 - 1);
+      float v0 = fetch(L, lx, ly);
+      for (int dy = -1; dy <= 1; ++dy)
+        for (int dx = -1; dx <= 1; ++dx)
+          h.ll_step = max(h.ll_step, abs(fetch_clamped(L, lx + dx, ly + dy) - v0) * cp.unit * gl);
+    } else {
+      PlaneDesc C = k == 0 ? cp.llsrc : cp.llk1;
+      float gc    = k == 0 ? cp.gl0 : cp.gl1;
+      float mn = 3.0e38, mx = -3.0e38;
+      for (int y = (ay >> 1) - 1; y < (ay >> 1) + 3; ++y)
+        for (int x = (ax >> 1) - 1; x < (ax >> 1) + 3; ++x) {
+          float v = fetch_clamped(C, x, y);
+          mn      = min(mn, v);
+          mx      = max(mx, v);
+        }
+      h.e_chroma = max(h.e_chroma, (mx - mn) * cp.unit * gc);
+    }
+  }
+  h.flat = (h.e_hl + h.e_lh + h.e_hh) < P.flat_thr && h.ll_step < P.flat_thr && h.e_chroma < P.flat_thr;
+  return h;
+}
+
+// Encodes a block in the selected format, as two words in file byte order.
+uint2 encode(BlockPx p, Hints h) {
+  bool ref = (P.flags & 4) != 0;
+  if ((P.flags & 8) != 0) {
+    if (ref) return etc2_encode_reference(p);
+    return etc2_encode_guided(p, h.valid, h.flat, h.e_hl, h.e_lh, h.e_hh, (P.flags & 32) != 0, (P.flags & 64) != 0,
+                              P.planar_energy);
+  }
+  if (ref) return bc1_encode_reference(p);
+  return bc1_encode_guided(p, int(P.refine), h.valid && h.flat);
+}
+
+[shader("compute")]
+[numthreads(16, 16, 1)]
+void fused_region(uint3 gid : SV_GroupID, uint3 ltid : SV_GroupThreadID) {
+  uint tid = ltid.y * 16 + ltid.x;
+  int rx0  = P.U0 + int(gid.x) * REGION;
+  int ry0  = P.V0 + int(gid.y) * REGION;
+  if (rx0 >= P.U1 || ry0 >= P.V1) return;  // the same for the whole workgroup
+  int rx1 = min(rx0 + REGION, P.U1);
+  int ry1 = min(ry0 + REGION, P.V1);
+  // The region's share of mip 1.
+  int m1x0 = P.R1u0 + (rx0 - P.U0) / 2;
+  int m1x1 = (rx1 == P.U1) ? P.R1u1 : P.R1u0 + (rx0 - P.U0 + REGION) / 2;
+  int m1y0 = P.R1v0 + (ry0 - P.V0) / 2;
+  int m1y1 = (ry1 == P.V1) ? P.R1v1 : P.R1v0 + (ry0 - P.V0 + REGION) / 2;
+  int rw = rx1 - rx0, rh = ry1 - ry0;
+
+  for (uint c = 0; c < P.nc; ++c) {
+    CompParams cp = P.comp[c];
+    int W, mx, my;
+    Window none = {0, 0, 0};
+    if (cp.luma_like != 0) {
+      // Level nl - 1: the half-resolution window the last level and mip 1 need.
+      int lx0, lx1, ly0, ly1;
+      ll_range(P.U0, P.U1, rx0, rx1, lx0, lx1);
+      ll_range(P.V0, P.V1, ry0, ry1, ly0, ly1);
+      lx0 = min(lx0, m1x0);
+      lx1 = max(lx1, m1x1);
+      ly0 = min(ly0, m1y0);
+      ly1 = max(ly1, m1y1);
+      synth(P.R1u0, P.R1u1, P.R1v0, P.R1v1, lx0, lx1, ly0, ly1, false, none, cp.llsrc, cp.b1[0], cp.b1[1],
+            cp.b1[2], tid, W, mx, my);
+      Window lw = {lx0, ly0, lx1 - lx0};
+      for (int idx = int(tid); idx < (lx1 - lx0) * (ly1 - ly0); idx += 256) {
+        int k = idx / lw.w;
+        int q = idx - k * lw.w;
+        SW[W1BASE + idx] = SW[(k + my) * W + q + mx];
+      }
+      GroupMemoryBarrierWithGroupSync();
+      // Mip 1 pixels of this component (fp16 pairs, 16 x 16).
+      for (int p = int(tid); p < 128; p += 256) {
+        int ly = p / 8, lx = (p - ly * 8) * 2;
+        float v0 = 0.0, v1 = 0.0;
+        int x = m1x0 + lx, y = m1y0 + ly;
+        if (y < m1y1) {
+          if (x < m1x1) v0 = SW[W1BASE + (y - lw.y0) * lw.w + (x - lw.x0)] * cp.unit * cp.g1;
+          if (x + 1 < m1x1) v1 = SW[W1BASE + (y - lw.y0) * lw.w + (x + 1 - lw.x0)] * cp.unit * cp.g1;
+        }
+        PX[PXHALF + c * 128 + uint(p)] = pack2(v0, v1);
+      }
+      // Level nl from the half-resolution window.
+      synth(P.U0, P.U1, P.V0, P.V1, rx0, rx1, ry0, ry1, true, lw, cp.llsrc, cp.b0[0], cp.b0[1], cp.b0[2],
+            tid, W, mx, my);
+    } else {
+      // Chroma: level nl from the full LL plane of resolution nl - 1.
+      synth(P.U0, P.U1, P.V0, P.V1, rx0, rx1, ry0, ry1, false, none, cp.llsrc, cp.b0[0], cp.b0[1], cp.b0[2],
+            tid, W, mx, my);
+    }
+    // Mip 0 pixels of this component (fp16 pairs, 32 x 32).
+    for (int p = int(tid); p < 512; p += 256) {
+      int ly = p / 16, lx = (p - ly * 16) * 2;
+      float v0 = 0.0, v1 = 0.0;
+      if (ly < rh) {
+        if (lx < rw) v0 = SW[(ly + my) * W + lx + mx] * cp.unit;
+        if (lx + 1 < rw) v1 = SW[(ly + my) * W + lx + 1 + mx] * cp.unit;
+      }
+      PX[c * 512 + uint(p)] = pack2(v0, v1);
+    }
+    GroupMemoryBarrierWithGroupSync();
+  }
+
+  // The blocks: invocations 0..63 encode mip 0 (8 x 8 blocks), 64..79 mip 1 (4 x 4).
+  if ((P.flags & 2) != 0) {
+    if (tid < 64) {
+      int tx  = rx0 - P.ox0 + 4 * int(tid % 8);
+      int ty  = ry0 - P.oy0 + 4 * int(tid / 8);
+      int txe = min(rx1 - P.ox0, int(P.w0));
+      int tye = min(ry1 - P.oy0, int(P.h0));
+      if (tx < txe && ty < tye) {
+        BlockPx p;
+        for (int i = 0; i < 16; ++i) {
+          int px   = min(tx + (i & 3), txe - 1) + P.ox0 - rx0;  // region-local, edges replicated
+          int py   = min(ty + (i >> 2), tye - 1) + P.oy0 - ry0;
+          int li   = py * REGION + px;
+          float3 v = float3(unpack_at(0, li), 0, 0);
+          if (P.nc > 1) {
+            v.y = unpack_at(512, li);
+            v.z = unpack_at(1024, li);
+          }
+          float3 rgb = to_rgb(v);
+          p.r[i]     = rgb.x;
+          p.g[i]     = rgb.y;
+          p.b[i]     = rgb.z;
+          p.y[i]     = 0.299 * rgb.x + 0.587 * rgb.y + 0.114 * rgb.z;
+        }
+        uint2 blk = encode(p, hints(0, P.ox0 + tx, P.oy0 + ty));
+        uint bi   = uint(ty / 4) * P.bw0 + uint(tx / 4);
+        blocks[P.blk0 + 2 * bi]     = blk.x;
+        blocks[P.blk0 + 2 * bi + 1] = blk.y;
+      }
+    } else if (tid < 80) {
+      uint t  = tid - 64;
+      int tx  = m1x0 - P.ox1 + 4 * int(t % 4);
+      int ty  = m1y0 - P.oy1 + 4 * int(t / 4);
+      int sxe = min(m1x1 - P.ox1, int(P.w1));
+      int sye = min(m1y1 - P.oy1, int(P.h1));
+      if (tx < sxe && ty < sye) {
+        BlockPx p;
+        for (int i = 0; i < 16; ++i) {
+          int x    = min(tx + (i & 3), sxe - 1) + P.ox1;  // absolute, edges replicated
+          int y    = min(ty + (i >> 2), sye - 1) + P.oy1;
+          int li   = (y - m1y0) * 16 + (x - m1x0);
+          float3 v = float3(0, 0, 0);
+          for (uint c = 0; c < P.nc; ++c) {
+            CompParams cp = P.comp[c];
+            float val = cp.luma_like != 0 ? unpack_at(PXHALF + c * 128, li) : fetch(cp.llsrc, x, y) * cp.unit * cp.g1;
+            if (c == 0) v.x = val;
+            else if (c == 1) v.y = val;
+            else v.z = val;
+          }
+          float3 rgb = to_rgb(v);
+          p.r[i]     = rgb.x;
+          p.g[i]     = rgb.y;
+          p.b[i]     = rgb.z;
+          p.y[i]     = 0.299 * rgb.x + 0.587 * rgb.y + 0.114 * rgb.z;
+        }
+        uint2 blk = encode(p, hints(1, P.ox1 + tx, P.oy1 + ty));
+        uint bi   = uint(ty / 4) * P.bw1 + uint(tx / 4);
+        blocks[P.blk1 + 2 * bi]     = blk.x;
+        blocks[P.blk1 + 2 * bi + 1] = blk.y;
+      }
+    }
+  }
+  if ((P.flags & 1) == 0) return;
+
+  // Debug output: the RGB pixels of mips 0 and 1 (float RGB).
+  for (int idx = int(tid); idx < REGION * REGION; idx += 256) {
+    int ly = idx / REGION, lx = idx - ly * REGION;
+    int tx = rx0 + lx - P.ox0, ty = ry0 + ly - P.oy0;
+    if (lx >= rw || ly >= rh || tx < 0 || ty < 0 || uint(tx) >= P.w0 || uint(ty) >= P.h0) continue;
+    float3 v = float3(0, 0, 0);
+    v.x      = unpack_at(0, idx);
+    if (P.nc > 1) {
+      v.y = unpack_at(512, idx);
+      v.z = unpack_at(1024, idx);
+    }
+    float3 rgb = to_rgb(v);
+    uint o     = P.out0 + (uint(ty) * P.w0 + uint(tx)) * 3;
+    outbuf[o]     = rgb.x;
+    outbuf[o + 1] = rgb.y;
+    outbuf[o + 2] = rgb.z;
+  }
+  for (int idx = int(tid); idx < 256; idx += 256) {
+    int ly = idx / 16, lx = idx - ly * 16;
+    int x = m1x0 + lx, y = m1y0 + ly;
+    int tx = x - P.ox1, ty = y - P.oy1;
+    if (x >= m1x1 || y >= m1y1 || tx < 0 || ty < 0 || uint(tx) >= P.w1 || uint(ty) >= P.h1) continue;
+    float3 v = float3(0, 0, 0);
+    for (uint c = 0; c < P.nc; ++c) {
+      CompParams cp = P.comp[c];
+      float val     = cp.luma_like != 0 ? unpack_at(PXHALF + c * 128, idx) : fetch(cp.llsrc, x, y) * cp.unit * cp.g1;
+      if (c == 0) v.x = val;
+      else if (c == 1) v.y = val;
+      else v.z = val;
+    }
+    float3 rgb = to_rgb(v);
+    uint o     = P.out1 + (uint(ty) * P.w1 + uint(tx)) * 3;
+    outbuf[o]     = rgb.x;
+    outbuf[o + 1] = rgb.y;
+    outbuf[o + 2] = rgb.z;
+  }
+}

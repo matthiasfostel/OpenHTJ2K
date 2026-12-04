@@ -1,0 +1,264 @@
+# JPEG 2000 → GPU texture pipeline (EXPERIMENTAL)
+
+`open_htj2k_gputex` turns a JPEG 2000 / HTJ2K codestream into a GPU block-compressed
+texture (BC1 or ETC2 RGB8, with mips) **from the wavelet coefficients**, without first
+decoding a full-resolution RGB bitmap. It is the CPU reference implementation of a GPU
+compute pipeline: every stage is written as the kernel it is meant to become, so the GPU
+port can be checked against it sample for sample.
+
+## Pipeline
+
+```
+codestream ─► 1 plan ─► 2 block decode ─► 3 coarse synthesis ─► 4 fused synthesis + encode ─► KTX/DDS
+              (filter)   (library)          (full LL planes,       (per 32x32 region: 2 luma
+                                             mips 2.. from LL)       levels + halo, chroma, BC1/ETC2
+                                                                     blocks of mips 0 and 1)
+```
+
+| Stage | Code | What it does |
+|---|---|---|
+| 1 plan | `texture_pipeline.cpp`, `run_pipeline` (filter) | Decides per code-block whether to decode it. Finest-level chroma detail is decoded only when its coded size says it carries detail (`-chroma auto`, threshold in coded bits per coefficient). |
+| 2 decode | `source/core/coding/subband_extract.cpp` | New library entry point `openhtj2k_decoder::invoke_subbands()`: code-blocks → dequantized subband planes, handed over tile by tile. No IDWT, no colour transform. |
+| 3 coarse | `Pipeline::tile` (stage 3) | Full-plane synthesis of the coarse levels: luma to LL2, chroma to LL1. Mips 2..NL come straight from the LL bands. |
+| 4 fused | `Pipeline::tile` (stage 4) | Per 32×32 region: the last two luma levels synthesized with a halo (4 samples for 9/7, 2 for 5/3); chroma synthesized from LL1 with zero detail where its finest detail was skipped; mip 0 and mip 1 blocks encoded at once. |
+| synthesis | `wavelet_synth.cpp` | Window synthesis with whole-sample symmetric extension; identical inside the window to synthesizing the whole tile. |
+| codecs | `block_codecs.cpp` | BC1 and ETC2 (individual, differential, planar) encoders, guided and reference, plus decoders. |
+
+Only mips 2 and smaller (1/16 of the pixels and less) are assembled as small float images
+before encoding. Mip 0 and mip 1 exist only per region.
+
+## Library addition
+
+`source/core/interface/subband_access.hpp` and `openhtj2k_decoder::invoke_subbands(filter, sink)`
+(additive; no existing behaviour changes, the full test suite passes):
+
+- `filter(const subband_codeblock_info&)` is asked about every code-block with coded data
+  (tile, component, resolution, orientation, position, passes, bytes); `false` skips its
+  block decoding (its samples are zero).
+- `sink(const subband_tile&)` receives every subband plane of a tile.
+- Units: 5/3 coefficients are integers in sample units. 9/7 coefficients have K and 1/K
+  already applied and are scaled by 2^(13 − bitdepth). Synthesis = the Annex F lifting
+  steps without the K step, horizontal pass first.
+- An intermediate 9/7 LL band is K times too large per axis for every level above it
+  (the decoder folds K into dequantization for the finest decoded resolution).
+  `TileComp::ll_gain()` corrects for this wherever an LL band is used as an image.
+- Supported: 9/7 and 5/3, any tiling, Part 1 and HT block coders. Not supported: ATK and
+  DFS (Part 2).
+- `invoke_subbands(filter, sink, options)` with `subband_options::defer_ht` hands the HT
+  code-blocks over undecoded: `subband_tile::ht_blocks` (position, size, passes, `pLSB`,
+  `M_b`, the library's own dequantization scale, segment lengths `Lcup`, `Scup`, `Lref`)
+  and their bytes in `subband_tile::ht_data`. The library first runs its own segment checks,
+  and it still decodes the blocks it would refuse or warn about in setup, Part 1 blocks,
+  region-of-interest components and blocks with only placeholder passes.
+  `also_decode` decodes the deferred blocks too, so a second decoder can be checked against
+  the library. `openhtj2k_decoder::ht_tables()` exposes the cleanup pass's CxtVLC and UVLC
+  tables.
+
+## Usage
+
+```
+open_htj2k_gputex -i in.j2c -o out.ktx -format bc1|etc2 [-compare -original src.ppm]
+open_htj2k_gputex -i in.j2c -o out.dds -format bc1
+open_htj2k_gputex -i in.j2c -verify      # synthesis vs the library's decode
+```
+
+`-compare` also decodes with the library, encodes those pixels with the reference
+encoder, and prints PSNR for mip 0 and for mips 1–4 against the library's `-reduce k`
+decode. `-h` lists the encoder switches used for the measurements below.
+
+## Verification
+
+- **Synthesis:** `-verify` matches the library's decode on all 70 conformance codestreams
+  the hook supports. Lossless (5/3) is bit-exact; lossy (9/7) differs by at most 1 LSB on
+  a handful of samples (float rounding).
+- **LL bands as images:** `-verify_ll` matches `-reduce 1..3` decodes to within 1 LSB on
+  the supported layouts. *Open item:* streams with 3×3- or 37×37-pixel tiles at odd
+  offsets (`p1_05`, `p1_06`, `ds1_ht_05_b11`) differ at LL−2/−3. The pipeline rejects
+  those layouts anyway.
+- **Bitstreams:**
+  - BC1: Pillow's DDS decoder reproduces the BC1 output exactly. Mesa (llvmpipe) differs
+    by at most ±1 on interpolated colours, which is normal BC1 decoder rounding.
+  - ETC2: Mesa's GLES ETC2 decoder reproduces the output bit-exactly, including the
+    planar, differential and individual modes.
+- **Tests:** CTest `gputex_*` (22 tests): synthesis checks, both formats end to end, and
+  rejection of unaligned tiles.
+
+## Results (kodim23, 768×512; PSNR in dB against the library's decode)
+
+"Pipeline" is this tool with its defaults; "reference" is the library decode + the
+full-pixel reference encoder (PCA + 2 least-squares refinements for BC1; both flips, both
+modes, and planar for ETC2).
+
+| Stream | Format | Bytes decoded | Pixels before encode | Mip 0 pipeline / reference |
+|---|---|---:|---:|---:|
+| Qfactor 70 | BC1 | 99.5% | 51.6 | 38.60 / 38.91 |
+| Qfactor 70 | ETC2 | 99.5% | 51.6 | 39.59 / 39.71 |
+| Qfactor 90 | BC1 | 98.7% | 49.9 | 38.43 / 38.80 |
+| Qfactor 90 | ETC2 | 98.7% | 49.9 | 38.94 / 39.17 |
+| Qfactor 98 | BC1 | 96.7% | 49.3 | 38.32 / 38.72 |
+| lossless 5/3 | BC1 | 100% | exact | 38.49 / 38.64 |
+| 256×256 tiles, Qfactor 90 | BC1 | 98.7% | 49.9 | 38.44 / 38.80 |
+| greyscale | ETC2 | 100% | exact | 41.88 / 42.15 |
+
+Mips (Qfactor 90, against `-reduce k`), pipeline / reference:
+
+| Format | Mip 1 | Mip 2 | Mip 3 | Mip 4 |
+|---|---:|---:|---:|---:|
+| BC1 | 36.53 / 36.74 | 34.24 / 34.51 | 31.23 / 31.71 | 27.69 / 28.09 |
+| ETC2 | 36.04 / 36.49 | 32.66 / 33.72 | 29.63 / 30.41 | 27.17 / 27.53 |
+
+## Findings
+
+1. **The finest-level chroma detail is nearly free to skip.** Upsampling chroma from LL1
+   by synthesis with zero detail costs 0.2–0.45 dB after block compression. The decode
+   saving depends on the stream:
+   - 0.5–3.5% of the bytes for Qfactor-coded lossy streams (visual weighting already
+     removes most of that detail);
+   - 40% for lossless streams, where `-chroma skip` must be chosen explicitly
+     (`auto` decodes them).
+2. **Nearest-neighbour chroma (2×2 per block) is not worth it.** It costs another
+   ~0.85 dB compared with zero-detail synthesis.
+3. **The luma-only shortcuts cost quality.** This was measured on identical pixels, with
+   the default kept on the better side:
+   - BC1 indices chosen from luma alone: −0.7 dB.
+   - ETC2 tables and modifiers fitted on luma alone: −0.3 dB.
+   - The ICT argument (a grey-axis offset changes luma only) is exact, but the clamping
+     and quantized endpoints make the luma ranking slightly wrong.
+4. **Endpoints from the luma regression are nearly as good as PCA.** BC1 with luma-fitted
+   endpoints, RGB indices and 2 refinements comes within 0.14 dB of PCA.
+5. **The wavelet hints pay off in two places:**
+   - ETC2 flip choice and planar gating together: +1.1 dB over the pixel-only fallback
+     (flip by sub-block variance, no planar) when only one flip is tried;
+   - flat early-out: at threshold 1.0, 2.4% of blocks skip encoding at a cost of
+     0.01 dB; this photo has few flat areas.
+6. **Intermediate 9/7 LL bands carry a K² gain per level** in this decoder (see above).
+   Ignoring it makes every value read from an LL band (mips, nearest chroma) about 51% too
+   large per level.
+
+## GPU backend (in progress)
+
+Kernels are written in **Slang** (`source/apps/gpu_texture/shaders/`). They keep to the
+WebGPU baseline: 32-bit types only, ≤16 KB of workgroup memory, ≤256 invocations per
+workgroup, ≤8 storage buffers, and parameters in a uniform buffer. Every kernel is
+compiled at build time to SPIR-V and WGSL (both embedded and used) and to Metal (written
+next to them, compile-checked for a later backend).
+
+The host side is a small backend-neutral interface, `gpu/gpu_device.hpp`: buffers,
+compute pipelines, dispatch, format query, and buffer → texture copy. It has two
+implementations, both loading their library at run time:
+
+- **Vulkan**, `gpu/vk_device.cpp` (`libvulkan`), running the SPIR-V.
+- **WebGPU**, `gpu/wgpu_device.cpp`, on Dawn's native library (`webgpu.h` of Dawn 138,
+  for example the `webgpu-dawn-138.0.7204.168` binary release Slang's own tests use),
+  running the WGSL. Dawn's WGSL compiler (Tint) validates every kernel against the WebGPU
+  rules when its pipeline is created: all six pass. The device keeps the baseline limits,
+  except for the buffer sizes, which go up to what the adapter allows. It turns on BC and
+  ETC2 texture compression where the adapter has them, and it refuses Dawn's null backend.
+  The run-time library is `$GPUTEX_DAWN_LIB`, else the one the build was configured with.
+
+`-backend vulkan|webgpu` picks one (default: the first built in). Through Dawn on Linux,
+WebGPU runs on Vulkan, so both backends run on Mesa lavapipe here.
+
+Build (off by default):
+
+```
+cmake -B build -DOPENHTJ2K_GPUTEX_VULKAN=ON -DOPENHTJ2K_GPUTEX_WEBGPU=ON \
+      -DOPENHTJ2K_SLANGC=/path/to/slangc \
+      -DOPENHTJ2K_VULKAN_INCLUDE_DIR=/path/to/Vulkan-Headers/include \
+      -DOPENHTJ2K_DAWN_DIR=/path/to/webgpu-dawn-138.0.7204.168-linux-x86_64
+open_htj2k_gputex -i in.j2c -gpu -o out.ktx   # stages 2 (HT blocks), 3 and 4 on the GPU
+open_htj2k_gputex -i in.j2c -gpu -cpu_decode -o out.ktx   # stage 2 on the CPU
+open_htj2k_gputex -i in.j2c -gpu_verify_decode   # GPU HT block decoder vs the library, bit for bit
+open_htj2k_gputex -i in.j2c -gpu_verify      # GPU synthesis vs the CPU reference
+open_htj2k_gputex -i in.j2c -format etc2 -gpu_verify_fused   # GPU pipeline vs CPU pipeline
+open_htj2k_gputex -i in.j2c -gpu -backend webgpu -o out.ktx   # the same through WebGPU
+```
+
+WebGPU against Vulkan, on the same device (lavapipe): every check passes on both, with the
+same numbers. The HT block decoder is bit-exact on all 45 HT conformance streams, the
+5/3 synthesis is bit-exact, and the 9/7 synthesis has the same maximum error. Textures
+from `-gpu` are byte-identical for most streams. A few streams differ in 2–3 blocks of
+about 33,000, where float rounding in the encoders goes the other way: Tint's code
+differs from Slang's SPIR-V. Texture PSNR is the same.
+
+The WebGPU mapping, as `wgpu_device.cpp` implements it:
+
+- `write_buffer` is `queue.writeBuffer`. Like the Vulkan backend's mapped memory, a write
+  lands before the next submit's commands, so callers write a buffer region once per batch
+  (parameter slots).
+- All dispatches of a batch go into one compute pass. WebGPU synchronizes dispatches that
+  share buffers by itself.
+- `read_buffer` copies into a mappable staging buffer, submits that copy on its own, then
+  maps the staging buffer.
+- BC1 is `BC1RGBAUnorm` (WebGPU has no RGB-only BC1, and the encoders never use the
+  transparent index). ETC2 is `ETC2RGB8Unorm`. Compressed texture sizes must be multiples
+  of 4, so the base level is rounded up. Block rows that are not a multiple of 256 bytes
+  are copied one at a time.
+
+**The tile buffer is split per component.** A single 4K tile with three components needs
+about 230 MB on the GPU. That is over WebGPU's 128 MB baseline for one storage binding,
+and over lavapipe's own Vulkan `maxStorageBufferRange` (128 MB): the Vulkan backend had been
+binding it anyway, undefined behaviour that happened to work. Each component's planes are
+now a buffer of their own, about 77 MB at 4K. The fused and coarse kernels bind three
+(`data0..2`, chosen by `PlaneDesc::buf`), and the synthesis and HT kernels are dispatched
+per component. A tile-component that still exceeds the device's limit (an 8K single tile,
+for example) fails with a clear message that suggests smaller tiles or `-reduce`.
+
+| Stage | GPU status |
+|---|---|
+| 3: synthesis (`synth.slang`, `synth_level`) | Done. Each 16×16-invocation workgroup synthesizes a 32×32 tile with a halo in 6.4 KB of workgroup memory. Matches the CPU on all 70 supported conformance streams, on Mesa lavapipe: 5/3 bit-exact; 9/7 within 0.0003 of a sample step (FMA rounding). |
+| 4: fused synthesis (`fused.slang`, `fused_region`) | Step 1 done: one workgroup per 32×32 region synthesizes the last two luma levels and the chroma, keeping the pixels of mips 0 and 1 as fp16 pairs. Workgroup memory: 16,128 bytes. `-gpu_verify_fused` compares those pixels with the CPU pipeline's: exact for 8-bit lossless; within 0.1 of an 8-bit step for lossy (85–88 dB), from fp16. |
+| 4: BC1 encoding in the kernel (`bc1.slang`) | Step 2 done: one invocation per 4×4 block, 64 for mip 0 and 16 for mip 1 per region, with the guided encoder (luma-regression endpoints, RGB indices, 2 refinements) or the reference one (`-reference`). Against the CPU encoder on the same streams, the texture PSNR is equal within 0.01 dB. 95–98% of blocks are identical for lossy streams and 99.9% for lossless; the others differ where fp16 pixels or float rounding fall on the other side of a quantization step. Wavelet hints (flat early-out) are not ported yet. |
+| 4: ETC2 in the kernel (`etc2.slang`), wavelet hints | Step 3 done. Individual, differential and planar modes, with the 64-bit block word kept as two 32-bit halves. The hints (flip, planar gating, flat blocks) are computed per block from the subbands in the tile buffer, as on the CPU. Against the CPU: texture PSNR equal within 0.01 dB; identical blocks 100% for 8-bit lossless, 97–99% otherwise. Mesa decodes the GPU-made ETC2 file bit-exactly. |
+| Coarse mips (`coarse.slang`: `coarse_gather`, `coarse_downsample`, `coarse_encode`) | Done. Per tile, the LL bands stage 3 left in the tile buffer are gathered into each coarse mip's float RGB image on the GPU. After the last tile, the mips past the decomposition levels are box-filtered from the one before, and every coarse mip is encoded without hints, as the CPU path does. Against the CPU: mips 3 and smaller 100% identical (including the box-filtered ones); mip 2 differs in at most 1 block of 1536 (float rounding). |
+| End to end: `-gpu` | Done. The HT code-blocks are decoded on the GPU (stage 2, below); the library decodes the rest on the CPU (Part 1 blocks, ROI). Everything else runs on the GPU. All mips' blocks end in one GPU buffer, from which the texture is filled with buffer → texture copies, with no host round trip. Writes KTX/DDS, works with `-compare`, and uploads the texture through buffer → texture copies where the device samples the format (lavapipe: BC1 yes, ETC2 no, like desktop GPUs). Pipeline creation (kernel compilation by the driver) is reported separately. |
+| 2: HT block decoding (`ht_decode.slang`, `ht_decode`) | Done. One invocation per code-block, straight into the tile buffer's subband planes: the cleanup pass (MEL, VLC and MagSgn readers, CxtVLC/UVLC tables in a storage buffer), SigProp, MagRef and dequantization. It is a port of the library's scalar decoder, operation for operation, with 32-bit types only (the 64-bit bit windows are two words). Per-block scratch holds two rows of quad words and a row of v_n words; blocks with refinement passes also get one state byte per sample, and keep sign-magnitude integers in their plane region until they are dequantized. A per-block status word reports a malformed quad (the library refuses it; so does `-gpu`) or a clamped U_q (warning). **Bit-exact** against the library on every HT code-block of every HT conformance stream: 45 streams, about 58,000 blocks and 95 million samples, about 21,000 of the blocks with SigProp and/or MagRef, including the causal mode and 1- to 4096-sample blocks. `-gpu` with and without `-cpu_decode` writes byte-identical textures. |
+
+Notes:
+
+- Slang names the SPIR-V entry point `main` unless `-fvk-use-entrypoint-name` is given;
+  the build passes it.
+- Metal reserves `main` as a name, so kernels use other entry-point names.
+- The RCT floor must be taken on integer samples. Above 8 bits, the kernel rounds its
+  rescaled fp16 values back to integers first; without that, 10-bit lossless was off by
+  up to one 8-bit step.
+- The WGSL output is validated by Dawn (Tint) when the WebGPU backend creates the
+  pipelines. It has not been run through Naga (wgpu, Firefox) or in a browser.
+- CTest GPU tests are added for each backend built: `gputex_gpu_*` (Vulkan) and
+  `gputex_wgpu_*` (WebGPU). The checks are skipped (exit code 77) where the backend has
+  no device.
+- One fuzzed test stream (`tests/data/security_dwt32_levels_fuzzed.jph`) has a malformed
+  block whose U_q the decoder clamps. On it, the GPU kernel matches the library's scalar
+  decoder (an `ENABLE_AVX2=OFF` build) bit for bit, but not its AVX2 decoder: the library's
+  own SIMD and scalar paths disagree on that malformed block. Valid streams are not
+  affected.
+- One invocation per code-block leaves a GPU mostly idle on small images (a 768×512 image
+  has about 300 blocks), and its lanes diverge. A workgroup per block, with the MagSgn
+  step (whose bit offsets are a prefix sum over the quads) spread over its lanes, is the
+  next step if real-GPU timings call for it.
+
+## Timing note
+
+The CPU timings printed by `-compare` are **not** the performance story. The library's
+SIMD decoder takes ~5 ms for this image; this reference code is plain scalar C++ written
+for clarity and kernel-shaped structure (fused stage ~50 ms for BC1). The performance
+claim to test is the GPU port.
+
+## Limitations
+
+- At least 2 decomposition levels.
+- 1 or 3 components; a 4th (alpha) is ignored.
+- Components must not be subsampled (no 4:2:0 / 4:2:2 yet).
+- Tiles must start on multiples of 8 pixels.
+- No ATK / DFS.
+- T and H ETC2 modes are not produced.
+
+## Next steps
+
+1. The Metal backend, the WebGPU backend in a browser (Emscripten, Dawn's
+   `emdawnwebgpu` port), and timings on real GPUs (including the stage 2 kernel's
+   occupancy).
+2. Add 4:2:0 input: chroma is already handled at LL1.
+3. Add alpha (BC3 / ETC2 RGBA8 with EAC).
+4. Add BC7 mode 6 and ASTC 4×4 targets.
+5. Allow tile layouts that are not multiples of 8 pixels, via per-tile block overlap.
