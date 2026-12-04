@@ -22,7 +22,7 @@ struct PlaneRef {
   int32_t x0 = 0, y0 = 0, x1 = 0, y1 = 0;
   ptrdiff_t stride = 0;
   const float *d   = nullptr;
-  PlaneRef() = default;
+  PlaneRef()       = default;
   PlaneRef(int32_t x0_, int32_t y0_, int32_t x1_, int32_t y1_, ptrdiff_t stride_, const float *d_)
       : x0(x0_), y0(y0_), x1(x1_), y1(y1_), stride(stride_), d(d_) {}
   float at(int32_t x, int32_t y) const { return d[(y - y0) * stride + (x - x0)]; }
