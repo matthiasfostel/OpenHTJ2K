@@ -39,7 +39,7 @@ class GpuHtDecoder {
     uint32_t pLSB, passes, causal, transformation;
     uint32_t pLSB_dq;
     float scale;
-    uint32_t pad0, pad;
+    uint32_t comp, pad;
   };
   static_assert(sizeof(Job) == 64, "Job layout");
   void reserve(BufferId &b, size_t &cap, size_t bytes);
@@ -47,7 +47,8 @@ class GpuHtDecoder {
   // Any block; blocks of at most 64 x 64 samples; such blocks with the cleanup pass only.
   PipelineId pipe_, pipe_small_, pipe_cleanup_;
   BufferId params_ = UINT32_MAX, tables_ = UINT32_MAX, jobs_ = UINT32_MAX, bytes_buf_ = UINT32_MAX;
-  BufferId status_ = UINT32_MAX;
+  BufferId status_   = UINT32_MAX;
+  BufferId dummy_[3] = {UINT32_MAX, UINT32_MAX, UINT32_MAX};
   size_t jobs_cap_ = 0, bytes_cap_ = 0, status_cap_ = 0;
   uint32_t params_slots_ = 0;
   uint32_t pending_      = 0;  // jobs of the last decode() not yet checked

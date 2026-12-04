@@ -411,7 +411,8 @@ class VulkanDevice final : public Device {
       writes[i].pBufferInfo     = &infos[i];
     }
     vkUpdateDescriptorSets(device_, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
-    barrier(cmd_);
+    if (!overlap_ || !overlap_started_) barrier(cmd_);
+    overlap_started_ = overlap_;
     vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipe);
     vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout, 0, 1, &set, 0, nullptr);
     vkCmdDispatch(cmd_, gx, gy, gz);
@@ -464,6 +465,10 @@ class VulkanDevice final : public Device {
     timing_ = true;
     reset_timing();
     return true;
+  }
+  void set_overlap(bool on) override {
+    overlap_         = on;
+    overlap_started_ = false;
   }
   void set_stage(uint32_t stage) override { stage_ = stage < GPU_NUM_STAGES ? stage : 0; }
   void reset_timing() override { stage_ns_.assign(GPU_NUM_STAGES, 0.0); }
@@ -799,8 +804,9 @@ class VulkanDevice final : public Device {
   uint32_t ts_bits_  = 0;
   VkQueryPool qpool_ = VK_NULL_HANDLE;
   bool timing_       = false;
-  uint32_t stage_    = 0;
-  uint32_t q_used_   = 0;
+  bool overlap_ = false, overlap_started_ = false;
+  uint32_t stage_  = 0;
+  uint32_t q_used_ = 0;
   std::vector<uint32_t> q_stage_;
   std::vector<double> stage_ns_;
   std::vector<Buf> bufs_;

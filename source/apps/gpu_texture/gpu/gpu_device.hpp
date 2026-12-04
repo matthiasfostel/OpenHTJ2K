@@ -67,6 +67,10 @@ class Device {
   // The largest storage buffer one binding may cover (128 MB in the WebGPU baseline).
   virtual size_t max_storage_binding() const = 0;
 
+  // Between set_overlap(true) and set_overlap(false), dispatches after the first need not
+  // wait for each other (they touch disjoint data); a backend may run them concurrently.
+  virtual void set_overlap(bool) {}
+
   // Optional GPU timing.  enable_timing() returns false where the backend cannot time
   // work on the GPU.  Once enabled, the GPU time of the work recorded after set_stage(s) is
   // added to stage s (GpuStage) when it has run; stage_ms() returns the sums since

@@ -23,8 +23,8 @@
 // quad that would need 128 or more MagSgn bits, which the library refuses, sets bit 0 of
 // the block's status word, and a clamped U_q (the library warns) sets bit 1.
 
-// One dispatch per component (each component's planes are a buffer of their own): jobs
-// first .. first + num_jobs - 1.
+// One dispatch per kernel variant, every component's blocks: jobs first .. first +
+// num_jobs - 1.
 struct HtParams {
   uint num_jobs;
   uint first;
@@ -42,7 +42,7 @@ struct HtJob {
   uint transformation;  // 1 reversible
   uint pLSB_dq;         // 31 - M_b
   float scale;          // lossy dequantization scale
-  uint pad0;
+  uint comp;  // component: which plane buffer
   uint pad;
 };
 
@@ -52,8 +52,23 @@ struct HtJob {
 [[vk::binding(3, 0)]] StructuredBuffer<uint> tables;  // CxtVLC 0 | CxtVLC 1 | UVLC 0 | UVLC 1
 // The tile's planes, as raw words: the refinement passes keep sign-magnitude integers
 // there until the block is dequantized, so no value passes through a float register.
-[[vk::binding(4, 0)]] RWStructuredBuffer<uint> data;  // the component's buffer
-[[vk::binding(5, 0)]] RWStructuredBuffer<uint> status;
+// The tile's planes, a buffer per component; HtJob::comp picks one.
+[[vk::binding(4, 0)]] RWStructuredBuffer<uint> data0;
+[[vk::binding(5, 0)]] RWStructuredBuffer<uint> data1;
+[[vk::binding(6, 0)]] RWStructuredBuffer<uint> data2;
+[[vk::binding(7, 0)]] RWStructuredBuffer<uint> status;
+
+static uint g_comp;  // the block's component
+uint ld(uint o) {
+  if (g_comp == 0u) return data0[o];
+  if (g_comp == 1u) return data1[o];
+  return data2[o];
+}
+void stw(uint o, uint v) {
+  if (g_comp == 0u) data0[o] = v;
+  else if (g_comp == 1u) data1[o] = v;
+  else data2[o] = v;
+}
 
 static const uint kLanes = 32;
 
@@ -355,7 +370,7 @@ void put(HtJob j, uint y, uint x, uint val) {
   if (y < j.h && x < j.w) {
     uint o = j.dst + y * j.stride + x;
     // One pass: the dequantized value.  More: the raw value, refined after the passes.
-    data[o] = j.passes == 1u ? dequant(j, val) : val;
+    stw(o, j.passes == 1u ? dequant(j, val) : val);
   }
 }
 
@@ -588,6 +603,7 @@ void HT_ENTRY(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
 
   // The block's bytes, line buffers and states into workgroup memory.
   g_base       = j.data;
+  g_comp       = j.comp;
   uint nbytes  = j.Lcup + j.Lref;
   g_cached     = min(nbytes, kByteWords * 4u);
   uint nwords  = (g_cached + 3u) / 4u;
@@ -617,14 +633,14 @@ void HT_ENTRY(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
     for (uint k = lane; k < j.w * j.h; k += kLanes) {
       uint i = k / j.w, c = k - i * j.w;
       uint o = j.dst + i * j.stride + c;
-      uint v = data[o];
+      uint v = ld(o);
       if (passes_on) {
         uint s = st_get((i + 1u) * sw + c + 1u);
         if (((s >> SH_REF) & 1u) != 0u) v |= (1u << pl) | (1u << (pl - 1u)) | (((s >> SH_SPSIGN) & 1u) << 31);
         if (j.passes > 2u && (s & 1u) != 0u)
           v = (v & ((0xFFFFFFFEu | ((s >> SH_MRBIT) & 1u)) << pl)) | (1u << (pl - 1u));
       }
-      data[o] = dequant(j, v);
+      stw(o, dequant(j, v));
     }
   }
   if (lane == 0u) status[jid] = st;

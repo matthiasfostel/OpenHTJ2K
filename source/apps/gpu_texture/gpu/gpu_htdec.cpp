@@ -19,15 +19,20 @@ GpuHtDecoder::GpuHtDecoder(Device &dev) : dev_(dev) {
   pipe_ = dev_.create_pipeline(
       kernel_ht_decode(),
       {BindingKind::Uniform, BindingKind::StorageRead, BindingKind::StorageRead, BindingKind::StorageRead,
-       BindingKind::StorageReadWrite, BindingKind::StorageReadWrite});
+       BindingKind::StorageReadWrite, BindingKind::StorageReadWrite, BindingKind::StorageReadWrite,
+       BindingKind::StorageReadWrite});
   pipe_small_ = dev_.create_pipeline(
       kernel_ht_decode_small(),
       {BindingKind::Uniform, BindingKind::StorageRead, BindingKind::StorageRead, BindingKind::StorageRead,
-       BindingKind::StorageReadWrite, BindingKind::StorageReadWrite});
+       BindingKind::StorageReadWrite, BindingKind::StorageReadWrite, BindingKind::StorageReadWrite,
+       BindingKind::StorageReadWrite});
   pipe_cleanup_ = dev_.create_pipeline(
       kernel_ht_decode_cleanup(),
       {BindingKind::Uniform, BindingKind::StorageRead, BindingKind::StorageRead, BindingKind::StorageRead,
-       BindingKind::StorageReadWrite, BindingKind::StorageReadWrite});
+       BindingKind::StorageReadWrite, BindingKind::StorageReadWrite, BindingKind::StorageReadWrite,
+       BindingKind::StorageReadWrite});
+  // Bound for the plane buffers of components a tile does not have.
+  for (BufferId &d : dummy_) d = dev_.create_buffer(16, BufferKind::Storage);
   // The tables, widened to words: CxtVLC 0 | CxtVLC 1 | UVLC 0 | UVLC 1.
   const open_htj2k::subband_ht_tables t = open_htj2k::openhtj2k_decoder::ht_tables();
   std::vector<uint32_t> w;
@@ -41,7 +46,7 @@ GpuHtDecoder::GpuHtDecoder(Device &dev) : dev_(dev) {
 }
 
 GpuHtDecoder::~GpuHtDecoder() {
-  for (BufferId b : {params_, tables_, jobs_, bytes_buf_, status_})
+  for (BufferId b : {params_, tables_, jobs_, bytes_buf_, status_, dummy_[0], dummy_[1], dummy_[2]})
     if (b != UINT32_MAX) dev_.destroy_buffer(b);
 }
 
@@ -57,23 +62,22 @@ void GpuHtDecoder::decode(const open_htj2k::subband_tile &t, const GpuTile &tile
   if (pending_ != 0) throw std::runtime_error("GpuHtDecoder::check() was not called");
   std::vector<Job> jobs;
   jobs.reserve(t.ht_blocks.size());
-  // Groups g = 3 c + kind: the blocks of component c (each component's planes are a
-  // buffer of their own), by the kernel that decodes them, the one with the least
-  // workgroup memory that can: 0 blocks of at most 64 x 64 samples with the cleanup pass
-  // only, 1 other blocks of at most 64 x 64 samples, 2 larger blocks.  Jobs of group g:
-  // first[g] .. first[g + 1] - 1.
+  // Groups g = 3 k + kind: the blocks of components 3 k .. 3 k + 2 (the kernel binds three
+  // plane buffers; the pipeline has at most 3 components, checks may have more), by the
+  // kernel that decodes them, the one with the least workgroup memory that can: 0 blocks
+  // of at most 64 x 64 samples with the cleanup pass only, 1 other blocks of at most
+  // 64 x 64 samples, 2 larger blocks.  A group is one dispatch, and the dispatches may
+  // overlap (they write disjoint samples).  Jobs of group g: first[g] .. first[g + 1] - 1.
   auto kind = [](const open_htj2k::subband_ht_block &b) -> uint32_t {
     if (b.width > 64 || b.height > 64) return 2;
     return b.num_ht_passes > 1 ? 1u : 0u;
   };
-  const uint32_t ng = 3u * nc;
+  const uint32_t ng = 3u * ((nc + 2u) / 3u);
   std::vector<uint32_t> first(ng + 1u, 0);
   for (uint32_t g = 0; g < ng; ++g) {
-    const uint16_t c = static_cast<uint16_t>(g / 3u);
-    first[g]         = static_cast<uint32_t>(jobs.size());
+    first[g] = static_cast<uint32_t>(jobs.size());
     for (const open_htj2k::subband_ht_block &b : t.ht_blocks) {
-      if (b.component != c) continue;
-      if (kind(b) != g % 3u) continue;
+      if (b.component >= nc || b.component / 3u != g / 3u || kind(b) != g % 3u) continue;
       const PlaneDesc &d =
           b.resolution == 0 ? tile.ll(b.component, 0) : tile.band(b.component, b.resolution, b.orientation);
       const int32_t bx = static_cast<int32_t>(b.x0), by = static_cast<int32_t>(b.y0);
@@ -94,6 +98,7 @@ void GpuHtDecoder::decode(const open_htj2k::subband_tile &t, const GpuTile &tile
       j.transformation = b.transformation;
       j.pLSB_dq        = 31u - b.M_b;
       j.scale          = b.scale;
+      j.comp           = b.component % 3u;
       // The kernel's workgroup memory holds the line buffers and states of any code-block
       // the standard allows (at most 1024 samples wide, 4096 in all).
       const size_t QW = (b.width + 1u) / 2u, QH = (b.height + 1u) / 2u;
@@ -121,14 +126,22 @@ void GpuHtDecoder::decode(const open_htj2k::subband_tile &t, const GpuTile &tile
     params_slots_ = ng;
     params_       = dev_.create_buffer(dev_.uniform_alignment() * ng, BufferKind::Uniform);
   }
-  for (uint32_t g = 0; g < ng; ++g) {
-    const uint16_t c  = static_cast<uint16_t>(g / 3u);
+  // Component c's plane buffer; distinct stand-ins past the last (WebGPU refuses one
+  // buffer in two writable bindings).
+  auto plane = [&](uint32_t g, uint32_t k) {
+    const uint32_t c = 3u * (g / 3u) + k;
+    return c < nc ? tile.data(static_cast<uint16_t>(c)) : dummy_[k];
+  };
+  dev_.set_stage(GPU_STAGE_HT);
+  dev_.set_overlap(true);
+  // Larger and refined blocks first: they take longest.
+  for (uint32_t i = 0; i < ng; ++i) {
+    const uint32_t g  = 3u * (i / 3u) + (2u - i % 3u);
     const uint32_t cn = first[g + 1u] - first[g];
     if (cn == 0) continue;
     const uint32_t params[4] = {cn, first[g], 0, 0};
     const size_t at          = dev_.uniform_alignment() * g;
     dev_.write_buffer(params_, at, params, sizeof(params));
-    dev_.set_stage(GPU_STAGE_HT);
     dev_.dispatch(g % 3u == 0   ? pipe_cleanup_
                   : g % 3u == 1 ? pipe_small_
                                 : pipe_,
@@ -136,10 +149,13 @@ void GpuHtDecoder::decode(const open_htj2k::subband_tile &t, const GpuTile &tile
                    {1, jobs_, 0, 0},
                    {2, bytes_buf_, 0, 0},
                    {3, tables_, 0, 0},
-                   {4, tile.data(c), 0, 0},
-                   {5, status_, 0, 0}},
+                   {4, plane(g, 0), 0, 0},
+                   {5, plane(g, 1), 0, 0},
+                   {6, plane(g, 2), 0, 0},
+                   {7, status_, 0, 0}},
                   std::min<uint32_t>(cn, 65535), (cn + 65534) / 65535, 1);  // a workgroup per block
   }
+  dev_.set_overlap(false);
   pending_ = n;
   blocks_ += n;
 }
