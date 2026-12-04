@@ -71,6 +71,9 @@ struct PipelineStats {
   uint64_t regions = 0, regions_chroma_synth = 0;
   uint64_t blocks_mip0 = 0, blocks_flat = 0;
   uint64_t gpu_cblk_decoded = 0, gpu_cblk_bytes = 0;  // GPU path: HT code-blocks decoded there
+  // GPU path, host side (wall clock): packing the planes for upload, writing them to the
+  // device, waiting for submitted work, reading the blocks back.
+  double t_host_pack_ms = 0, t_host_write_ms = 0, t_host_wait_ms = 0, t_host_readback_ms = 0;
 };
 
 struct TextureResult {

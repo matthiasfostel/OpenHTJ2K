@@ -38,12 +38,14 @@ class FusedPass {
 
   // One tile of the image (tiles in codestream order; tile 0 first).  nc: 1 or 3
   // components used; ycc: the colour transform is in use.
-  void tile(const open_htj2k::subband_tile &t, uint16_t nc, bool ycc);
+  void tile(const open_htj2k::subband_tile &t, uint16_t nc, bool ycc, bool all_deferred = false);
 
   uint32_t width() const { return w0_; }
   uint32_t height() const { return h0_; }
   uint32_t num_mips() const { return num_mips_; }
   const GpuHtDecoder *ht_decoder() const { return ht_.get(); }
+  const GpuTile &gpu_tile() const { return tile_; }
+  double wait_ms() const { return wait_ms_; }  // host time in submits (wall clock)
   uint8_t levels() const { return nl_; }
   // After the last tile:
   std::vector<float> mip0_rgb() const;  // debug images, float RGB on the 0..255 scale
@@ -67,6 +69,7 @@ class FusedPass {
   PipelineId fused_, gather_, downsample_, encode_;
   GpuTile tile_;
   std::unique_ptr<GpuHtDecoder> ht_;
+  double wait_ms_  = 0;
   BufferId params_ = UINT32_MAX, out_ = UINT32_MAX, blocks_ = UINT32_MAX;
   BufferId images_ = UINT32_MAX, cparams_ = UINT32_MAX;
   size_t cslot_      = 0;  // next free slot of cparams_

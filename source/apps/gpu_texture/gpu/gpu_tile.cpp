@@ -3,6 +3,7 @@
 
 #include "gpu_tile.hpp"
 
+#include <chrono>
 #include <stdexcept>
 
 #include "gputex_kernels.hpp"
@@ -41,33 +42,44 @@ GpuTile::~GpuTile() {
   if (params_ != UINT32_MAX) dev_.destroy_buffer(params_);
 }
 
-void GpuTile::upload(const open_htj2k::subband_tile &t, uint16_t nc) {
+void GpuTile::upload(const open_htj2k::subband_tile &t, uint16_t nc, bool zero) {
+  using Clock = std::chrono::steady_clock;
+  auto ms     = [](Clock::time_point a, Clock::time_point b) {
+    return std::chrono::duration<double, std::milli>(b - a).count();
+  };
   if (comps_.size() < nc) comps_.resize(nc);
-  std::vector<float> host;
   for (uint16_t c = 0; c < nc; ++c) {
-    Comp &cp = comps_[c];
-    host.clear();
-    auto add = [&](const PlaneRef &p) -> PlaneDesc {
-      const size_t off = host.size();
-      for (int32_t y = p.y0; y < p.y1; ++y)
-        for (int32_t x = p.x0; x < p.x1; ++x) host.push_back(p.at(x, y));
-      return desc(c, off, p.x0, p.y0, p.x1, p.y1);
+    Comp &cp          = comps_[c];
+    const auto t_pack = Clock::now();
+    // The layout: the LL band, the detail bands level by level, then room for the LL
+    // planes the synthesis writes (never uploaded: the kernel writes every sample).
+    size_t floats = 0;
+    std::vector<PlaneRef> src;
+    std::vector<PlaneDesc> dst;
+    auto place = [&](const PlaneRef &p) -> PlaneDesc {
+      const PlaneDesc d = desc(c, floats, p.x0, p.y0, p.x1, p.y1);
+      floats += static_cast<size_t>(p.width()) * static_cast<size_t>(p.height());
+      src.push_back(p);
+      dst.push_back(d);
+      return d;
     };
     cp.tc            = TileComp{};
     cp.tc.tc         = &t.components[c];
     const uint8_t nl = cp.tc.nl();
     cp.ll.assign(nl + 1u, PlaneDesc{});
     cp.bands.assign(3u * (nl + 1u), PlaneDesc{});
-    cp.ll[0] = add(cp.tc.ll0());
+    cp.ll[0] = place(cp.tc.ll0());
     for (uint8_t r = 1; r <= nl; ++r)
-      for (uint8_t o = 1; o <= 3; ++o) cp.bands[3u * r + o - 1] = add(cp.tc.band(r, o));
+      for (uint8_t o = 1; o <= 3; ++o) cp.bands[3u * r + o - 1] = place(cp.tc.band(r, o));
+    const size_t subband_floats = floats;
     for (uint8_t r = 1; r <= nl; ++r) {
-      cp.ll[r] = desc(c, host.size(), cp.tc.u0(r), cp.tc.v0(r), cp.tc.u1(r), cp.tc.v1(r));
-      host.resize(host.size()
-                  + static_cast<size_t>(cp.tc.u1(r) - cp.tc.u0(r))
-                        * static_cast<size_t>(cp.tc.v1(r) - cp.tc.v0(r)));
+      cp.ll[r] = desc(c, floats, cp.tc.u0(r), cp.tc.v0(r), cp.tc.u1(r), cp.tc.v1(r));
+      floats +=
+          static_cast<size_t>(cp.tc.u1(r) - cp.tc.u0(r)) * static_cast<size_t>(cp.tc.v1(r) - cp.tc.v0(r));
     }
-    const size_t bytes = host.size() * sizeof(float);
+    const size_t bytes = floats * sizeof(float);
+    const auto t_write = Clock::now();
+    pack_ms += ms(t_pack, t_write);
     if (bytes > dev_.max_storage_binding()) {
       throw std::runtime_error("a tile-component needs " + std::to_string(bytes >> 20)
                                + " MB on the GPU, more than one binding may hold on this device ("
@@ -79,7 +91,19 @@ void GpuTile::upload(const open_htj2k::subband_tile &t, uint16_t nc) {
       cp.buf = dev_.create_buffer(bytes, BufferKind::Storage);
       cp.cap = bytes;
     }
-    if (bytes > 0) dev_.write_buffer(cp.buf, 0, host.data(), bytes);
+    if (zero) {
+      // Every coded block of the tile is decoded on the GPU: the subbands start as zeros.
+      dev_.zero_buffer(cp.buf, 0, subband_floats * sizeof(float));
+    } else {
+      for (size_t i = 0; i < src.size(); ++i) {
+        const PlaneRef &p = src[i];
+        if (p.width() <= 0 || p.height() <= 0) continue;
+        dev_.write_rows(cp.buf, size_t{dst[i].offset} * sizeof(float), p.d,
+                        static_cast<size_t>(p.width()) * sizeof(float),
+                        static_cast<size_t>(p.stride) * sizeof(float), static_cast<size_t>(p.height()));
+      }
+    }
+    write_ms += ms(t_write, Clock::now());
   }
   nc_          = nc;
   params_used_ = 0;

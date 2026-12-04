@@ -128,7 +128,7 @@ void FusedPass::start(const open_htj2k::subband_tile_component &c0, uint8_t nl) 
   started_            = true;
 }
 
-void FusedPass::tile(const open_htj2k::subband_tile &t, uint16_t nc, bool ycc) {
+void FusedPass::tile(const open_htj2k::subband_tile &t, uint16_t nc, bool ycc, bool all_deferred) {
   if (t.components.size() < nc) throw std::runtime_error("tile without all components");
   const open_htj2k::subband_tile_component &c0 = t.components[0];
   const uint8_t nl                             = c0.num_levels;
@@ -150,7 +150,7 @@ void FusedPass::tile(const open_htj2k::subband_tile &t, uint16_t nc, bool ycc) {
   }
 
   // Stage 2: the HT code-blocks the library deferred, into the uploaded planes.
-  tile_.upload(t, nc);
+  tile_.upload(t, nc, all_deferred && opt_.gpu_decode);
   if (!t.ht_blocks.empty()) {
     if (!opt_.gpu_decode) throw std::runtime_error("deferred HT code-blocks without gpu_decode");
     if (!ht_) ht_.reset(new GpuHtDecoder(dev_));
@@ -236,7 +236,9 @@ void FusedPass::tile(const open_htj2k::subband_tile &t, uint16_t nc, bool ycc) {
                   gx, gy, 1);
   gather_coarse(nc, ycc);
   // The tile's buffers are reused by the next tile.
+  const auto t_wait = Clock::now();
   tile_.submit();
+  wait_ms_ += ms_since(t_wait);
   if (ht_) ht_->check();
   cslot_ = 0;
 }
@@ -347,7 +349,9 @@ void FusedPass::finish() {
                    {5, blocks_, 0, 0}},
                   (cp.bw + 7) / 8, (cp.bh + 7) / 8, 1);
   }
+  const auto t_wait = Clock::now();
   dev_.submit();
+  wait_ms_ += ms_since(t_wait);
   cslot_ = 0;
 }
 
@@ -403,6 +407,7 @@ TextureResult run_gpu_pipeline(const std::vector<uint8_t> &codestream, const Pip
     throw std::runtime_error("the pipeline needs at least 2 decomposition levels");
   const uint8_t nl = static_cast<uint8_t>(levels - opt.reduce);
   double sink_ms   = 0;
+  size_t accepted  = 0;  // code-blocks of the current tile the library is asked to decode
   open_htj2k::subband_options so;
   so.defer_ht = opt.gpu_decode;
   dec.invoke_subbands(
@@ -411,6 +416,7 @@ TextureResult run_gpu_pipeline(const std::vector<uint8_t> &codestream, const Pip
         res.stats.cblk_bytes_total += i.length;
         const bool d = plan_codeblock(opt, ycc, nl, i);
         if (d) {
+          ++accepted;
           ++res.stats.cblk_decoded;
           res.stats.cblk_bytes_decoded += i.length;
         }
@@ -418,7 +424,9 @@ TextureResult run_gpu_pipeline(const std::vector<uint8_t> &codestream, const Pip
       },
       [&](const open_htj2k::subband_tile &t) {
         const auto t0 = Clock::now();
-        pass.tile(t, nc, ycc);
+        // Every block to decode was deferred to the GPU: no plane holds CPU-decoded data.
+        pass.tile(t, nc, ycc, accepted == t.ht_blocks.size());
+        accepted = 0;
         sink_ms += ms_since(t0);
       },
       so);
@@ -439,7 +447,9 @@ TextureResult run_gpu_pipeline(const std::vector<uint8_t> &codestream, const Pip
   const auto t_def = Clock::now();
   pass.finish();
   res.stats.t_deferred_ms = ms_since(t_def);
+  const auto t_rb         = Clock::now();
   for (uint32_t k = 0; k < res.mips.size(); ++k) res.mips[k].blocks = pass.blocks(k);
+  res.stats.t_host_readback_ms = ms_since(t_rb);
   if (opt.capture_pixels) {
     res.mip0_rgb = pass.mip0_rgb();
     res.mip1_rgb = pass.mip1_rgb();
@@ -458,8 +468,11 @@ TextureResult run_gpu_pipeline(const std::vector<uint8_t> &codestream, const Pip
     dev.destroy_texture(tex);
     res.uploaded = true;
   }
-  res.stats.t_total_ms  = ms_since(t_start) - res.stats.t_setup_ms;
-  res.stats.t_decode_ms = res.stats.t_total_ms - sink_ms - res.stats.t_deferred_ms;
+  res.stats.t_host_pack_ms  = pass.gpu_tile().pack_ms;
+  res.stats.t_host_write_ms = pass.gpu_tile().write_ms;
+  res.stats.t_host_wait_ms  = pass.wait_ms();
+  res.stats.t_total_ms      = ms_since(t_start) - res.stats.t_setup_ms;
+  res.stats.t_decode_ms     = res.stats.t_total_ms - sink_ms - res.stats.t_deferred_ms;
   return res;
 }
 

@@ -208,7 +208,7 @@ struct Series {
 };
 
 int bench(const std::vector<uint8_t> &cs, const PipelineOptions &opt, bool use_gpu, int runs) {
-  Series total, cpu, setup;
+  Series total, cpu, setup, pack, write, wait, readback;
   std::vector<Series> stage;
   bool timed = false;
   TextureResult last;
@@ -244,6 +244,10 @@ int bench(const std::vector<uint8_t> &cs, const PipelineOptions &opt, bool use_g
     total.add(last.stats.t_total_ms);
     cpu.add(last.stats.t_decode_ms);
     setup.add(last.stats.t_setup_ms);
+    pack.add(last.stats.t_host_pack_ms);
+    write.add(last.stats.t_host_write_ms);
+    wait.add(last.stats.t_host_wait_ms);
+    readback.add(last.stats.t_host_readback_ms);
 #ifdef GPUTEX_GPU
     if (timed) {
       const std::vector<double> ms = dev->stage_ms();
@@ -263,6 +267,11 @@ int bench(const std::vector<uint8_t> &cs, const PipelineOptions &opt, bool use_g
               opt.threads);
   if (use_gpu) {
     std::printf("    pipeline creation, not above  %9.2f (%.2f)\n", setup.median(), setup.min());
+    std::printf("  host side (wall clock):\n");
+    std::printf("    packing planes for upload     %9.2f (%.2f)\n", pack.median(), pack.min());
+    std::printf("    writing them to the device    %9.2f (%.2f)\n", write.median(), write.min());
+    std::printf("    waiting for submitted work    %9.2f (%.2f)\n", wait.median(), wait.min());
+    std::printf("    reading the blocks back       %9.2f (%.2f)\n", readback.median(), readback.min());
     if (timed) {
       double sum = 0;
       std::printf("  GPU time by stage (timestamps):\n");

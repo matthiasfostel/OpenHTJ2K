@@ -36,12 +36,15 @@ class GpuTile {
   GpuTile &operator=(const GpuTile &) = delete;
 
   // Uploads every subband of the tile's first nc components and reserves a plane for
-  // every resolution 1..nl of each.
-  void upload(const open_htj2k::subband_tile &t, uint16_t nc);
+  // every resolution 1..nl of each.  zero: the subbands hold nothing yet (every coded
+  // block is decoded on the GPU), so they are zeroed on the device instead of uploaded.
+  void upload(const open_htj2k::subband_tile &t, uint16_t nc, bool zero = false);
   // Records the synthesis of resolutions 1..top of component c.
   void synthesize(uint16_t c, uint8_t top);
   // Runs what was recorded.
   void submit() { dev_.submit(); }
+  // Host time spent in upload(), since construction (wall clock, ms).
+  double pack_ms = 0, write_ms = 0;
 
   const PlaneDesc &ll(uint16_t c, uint8_t r) const { return comps_[c].ll[r]; }
   // Orientation o = SUBBAND_HL, LH or HH of resolution r >= 1.

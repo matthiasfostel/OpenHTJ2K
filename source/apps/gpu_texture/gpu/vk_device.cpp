@@ -72,6 +72,7 @@ namespace {
   X(vkCmdPipelineBarrier)          \
   X(vkCmdCopyBufferToImage)        \
   X(vkCmdCopyBuffer)               \
+  X(vkCmdFillBuffer)               \
   X(vkCreateQueryPool)             \
   X(vkDestroyQueryPool)            \
   X(vkCmdResetQueryPool)           \
@@ -286,6 +287,45 @@ class VulkanDevice final : public Device {
     VkBufferCopy c{st.used, offset, bytes};
     vkCmdCopyBuffer(ucmd_, st.buf, b.buf, 1, &c);
     st.used = (st.used + bytes + 15) & ~size_t{15};
+  }
+  void write_rows(BufferId id, size_t offset, const void *src, size_t row_bytes, size_t src_stride,
+                  size_t rows) override {
+    Buf &b             = bufs_.at(id);
+    const size_t bytes = row_bytes * rows;
+    if (offset + bytes > b.size) throw std::runtime_error("write_rows out of range");
+    if (bytes == 0) return;
+    const uint8_t *s = static_cast<const uint8_t *>(src);
+    uint8_t *d;
+    Stage *st = nullptr;
+    if (!b.staged) {
+      d = static_cast<uint8_t *>(b.map) + offset;
+    } else {
+      st = &stage_space(bytes);
+      d  = static_cast<uint8_t *>(st->map) + st->used;
+    }
+    if (src_stride == row_bytes) {
+      std::memcpy(d, s, bytes);
+    } else {
+      for (size_t y = 0; y < rows; ++y) std::memcpy(d + y * row_bytes, s + y * src_stride, row_bytes);
+    }
+    if (st != nullptr) {
+      begin_upload();
+      VkBufferCopy c{st->used, offset, bytes};
+      vkCmdCopyBuffer(ucmd_, st->buf, b.buf, 1, &c);
+      st->used = (st->used + bytes + 15) & ~size_t{15};
+    }
+  }
+  void zero_buffer(BufferId id, size_t offset, size_t bytes) override {
+    Buf &b = bufs_.at(id);
+    if (offset + bytes > b.size) throw std::runtime_error("zero_buffer out of range");
+    if (offset % 4 != 0 || bytes % 4 != 0) throw std::runtime_error("zero_buffer: not a multiple of 4");
+    if (bytes == 0) return;
+    if (!b.staged) {
+      std::memset(static_cast<uint8_t *>(b.map) + offset, 0, bytes);
+      return;
+    }
+    begin_upload();
+    vkCmdFillBuffer(ucmd_, b.buf, offset, bytes, 0);
   }
   void read_buffer(BufferId id, size_t offset, void *dst, size_t bytes) override {
     Buf &b = bufs_.at(id);

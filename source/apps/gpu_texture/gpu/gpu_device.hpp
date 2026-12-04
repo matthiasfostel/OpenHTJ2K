@@ -16,8 +16,10 @@
 // Kernels keep to the WebGPU baseline: 32-bit scalar types, <= 16 KB of workgroup memory,
 // <= 256 invocations per workgroup, at most 8 storage buffers per kernel.
 #pragma once
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <utility>
@@ -78,6 +80,22 @@ class Device {
   virtual void destroy_buffer(BufferId b)                                             = 0;
   virtual void write_buffer(BufferId b, size_t offset, const void *src, size_t bytes) = 0;
   virtual void read_buffer(BufferId b, size_t offset, void *dst, size_t bytes)        = 0;
+  // write_buffer of rows rows of row_bytes each, src_stride bytes apart in src, to
+  // consecutive bytes at offset.  The default packs them and calls write_buffer.
+  virtual void write_rows(BufferId b, size_t offset, const void *src, size_t row_bytes, size_t src_stride,
+                          size_t rows) {
+    std::vector<uint8_t> tmp(row_bytes * rows);
+    for (size_t y = 0; y < rows; ++y)
+      std::memcpy(tmp.data() + y * row_bytes, static_cast<const uint8_t *>(src) + y * src_stride,
+                  row_bytes);
+    write_buffer(b, offset, tmp.data(), tmp.size());
+  }
+  // Zeros bytes at offset (both multiples of 4), ordered like write_buffer.
+  virtual void zero_buffer(BufferId b, size_t offset, size_t bytes) {
+    const std::vector<uint8_t> zeros(std::min<size_t>(bytes, size_t{16} << 20), 0);
+    for (size_t done = 0; done < bytes; done += zeros.size())
+      write_buffer(b, offset + done, zeros.data(), std::min(zeros.size(), bytes - done));
+  }
 
   virtual PipelineId create_pipeline(const KernelCode &code, const std::vector<BindingKind> &layout) = 0;
 
