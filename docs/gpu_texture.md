@@ -172,7 +172,15 @@ open_htj2k_gputex -i in.j2c -gpu_verify_decode   # GPU HT block decoder vs the l
 open_htj2k_gputex -i in.j2c -gpu_verify      # GPU synthesis vs the CPU reference
 open_htj2k_gputex -i in.j2c -format etc2 -gpu_verify_fused   # GPU pipeline vs CPU pipeline
 open_htj2k_gputex -i in.j2c -gpu -backend webgpu -o out.ktx   # the same through WebGPU
+open_htj2k_gputex -i in.j2c -gpu -bench 10 -threads 8   # timing: median of 10 runs, GPU time by stage
 ```
+
+`-bench N` runs the pipeline once to warm up, then N more times, and reports the median
+and the minimum. It splits the time into the CPU part (parsing, non-HT blocks) and the GPU
+time of each stage, measured with Vulkan timestamp queries. Kernel compilation is listed
+apart. As the baseline, it times the library's own decode to RGB. On a discrete GPU, the
+Vulkan backend keeps storage buffers in video memory and writes and reads them through
+staging buffers; `GPUTEX_VK_STAGING=1` forces that path on any device (for testing).
 
 WebGPU against Vulkan, on the same device (lavapipe): every check passes on both, with the
 same numbers. The HT block decoder is bit-exact on all 45 HT conformance streams, the

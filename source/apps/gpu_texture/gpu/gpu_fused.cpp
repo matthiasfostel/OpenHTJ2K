@@ -224,6 +224,7 @@ void FusedPass::tile(const open_htj2k::subband_tile &t, uint16_t nc, bool ycc) {
   dev_.write_buffer(params_, 0, &fp, sizeof(fp));
   const uint32_t gx = static_cast<uint32_t>((fp.U1 - fp.U0 + kRegion - 1) / kRegion);
   const uint32_t gy = static_cast<uint32_t>((fp.V1 - fp.V0 + kRegion - 1) / kRegion);
+  dev_.set_stage(GPU_STAGE_FUSED);
   if (gx > 0 && gy > 0)
     dev_.dispatch(fused_,
                   {{0, params_, 0, sizeof(fp)},
@@ -286,6 +287,7 @@ void FusedPass::gather_coarse(uint16_t nc, bool ycc) {
     if (w == 0 || h == 0) continue;
     const size_t at = coarse_slot();
     dev_.write_buffer(cparams_, at, &cp, sizeof(cp));
+    dev_.set_stage(GPU_STAGE_COARSE);
     dev_.dispatch(gather_,
                   {{0, cparams_, at, sizeof(cp)},
                    {1, tdata(0), 0, 0},
@@ -313,6 +315,7 @@ void FusedPass::finish() {
       cp.dst_h        = h;
       const size_t at = coarse_slot();
       dev_.write_buffer(cparams_, at, &cp, sizeof(cp));
+      dev_.set_stage(GPU_STAGE_COARSE);
       dev_.dispatch(downsample_,
                     {{0, cparams_, at, sizeof(cp)},
                      {1, tdata(0), 0, 0},
@@ -334,6 +337,7 @@ void FusedPass::finish() {
     cp.planar_energy = opt_.enc.planar_energy;
     const size_t at  = coarse_slot();
     dev_.write_buffer(cparams_, at, &cp, sizeof(cp));
+    dev_.set_stage(GPU_STAGE_COARSE);
     dev_.dispatch(encode_,
                   {{0, cparams_, at, sizeof(cp)},
                    {1, tdata(0), 0, 0},
@@ -447,6 +451,7 @@ TextureResult run_gpu_pipeline(const std::vector<uint8_t> &codestream, const Pip
     // Straight from the GPU buffer the blocks were encoded into.
     const TextureId tex =
         dev.create_texture(bf, res.width, res.height, static_cast<uint32_t>(res.mips.size()));
+    dev.set_stage(GPU_STAGE_TEXTURE);
     for (uint32_t k = 0; k < res.mips.size(); ++k)
       dev.copy_to_texture(pass.blocks_buffer(), pass.blocks_offset(k), tex, k);
     dev.submit();

@@ -68,6 +68,8 @@ void usage(const char *prog) {
       "  -gpu_verify             check the GPU synthesis kernel against the CPU reference\n"
       "  -gpu_verify_fused       check the GPU fused region kernel's pixels (mips 0, 1) against the CPU\n"
       "  -gpu_verify_decode      check the GPU HT block decoder against the library's, bit for bit\n"
+      "  -bench N                time N runs after a warm-up (with -gpu: GPU time by stage), and\n"
+      "                          the library's decode to RGB as the baseline; no output files\n"
       "  -cpu_decode             with -gpu: decode the code-blocks on the CPU (stage 2 stays on the CPU)\n",
       prog, prog);
 }
@@ -187,6 +189,112 @@ int verify(const std::vector<uint8_t> &cs, uint8_t reduce, uint8_t below = 0) {
   std::printf("verify%s: %lld samples, %lld differ, max |diff| %d\n",
               below ? (" LL -" + std::to_string(below)).c_str() : "", n, mismatches, max_diff);
   return max_diff <= 1 ? 0 : 1;
+}
+
+// -bench N: one warm-up run, then N timed runs of the pipeline (GPU with -gpu), with the
+// library's own decode to RGB as the baseline.  On the GPU the device, and the driver's
+// shader cache, stay warm between runs; each run still creates its pipelines, which is
+// reported apart.
+struct Series {
+  std::vector<double> v;
+  void add(double x) { v.push_back(x); }
+  double median() const {
+    if (v.empty()) return 0;
+    std::vector<double> w = v;
+    std::sort(w.begin(), w.end());
+    return w.size() % 2 ? w[w.size() / 2] : 0.5 * (w[w.size() / 2 - 1] + w[w.size() / 2]);
+  }
+  double min() const { return v.empty() ? 0 : *std::min_element(v.begin(), v.end()); }
+};
+
+int bench(const std::vector<uint8_t> &cs, const PipelineOptions &opt, bool use_gpu, int runs) {
+  Series total, cpu, setup;
+  std::vector<Series> stage;
+  bool timed = false;
+  TextureResult last;
+#ifdef GPUTEX_GPU
+  std::unique_ptr<gpu::Device> dev;
+  if (use_gpu) {
+    std::string err;
+    dev = gpu::create_device(g_backend, err);
+    if (!dev) throw std::runtime_error("no GPU device: " + err);
+    std::printf("device: %s\n", dev->name().c_str());
+  }
+#else
+  if (use_gpu)
+    throw std::runtime_error(
+        "built without a GPU backend (OPENHTJ2K_GPUTEX_VULKAN / OPENHTJ2K_GPUTEX_WEBGPU)");
+#endif
+  for (int i = 0; i <= runs; ++i) {
+#ifdef GPUTEX_GPU
+    if (use_gpu && i == 1) {
+      timed = dev->enable_timing();
+      stage.assign(gpu::GPU_NUM_STAGES, Series());
+    }
+    if (timed) dev->reset_timing();
+    last = use_gpu ? gpu::run_gpu_pipeline(cs, opt, *dev) : run_pipeline(cs, opt);
+#else
+    last = run_pipeline(cs, opt);
+#endif
+    if (i == 0) {
+      std::printf("warm-up run: %.2f ms (+ %.2f ms pipeline creation)\n", last.stats.t_total_ms,
+                  last.stats.t_setup_ms);
+      continue;
+    }
+    total.add(last.stats.t_total_ms);
+    cpu.add(last.stats.t_decode_ms);
+    setup.add(last.stats.t_setup_ms);
+#ifdef GPUTEX_GPU
+    if (timed) {
+      const std::vector<double> ms = dev->stage_ms();
+      for (size_t k = 0; k < ms.size() && k < stage.size(); ++k) stage[k].add(ms[k]);
+    }
+#endif
+  }
+  size_t tex_bytes = 0;
+  for (const MipLevel &m : last.mips) tex_bytes += m.blocks.size();
+  size_t rgba_bytes = 0;
+  for (const MipLevel &m : last.mips) rgba_bytes += size_t{m.width} * m.height * 4;
+
+  std::printf("bench: %ux%u -> %s, %zu mips, %d runs after a warm-up: median (min) in ms\n", last.width,
+              last.height, opt.format == TexFormat::BC1 ? "BC1" : "ETC2", last.mips.size(), runs);
+  std::printf("  pipeline end to end             %9.2f (%.2f)\n", total.median(), total.min());
+  std::printf("    CPU: parse, non-HT blocks     %9.2f (%.2f)   threads %u\n", cpu.median(), cpu.min(),
+              opt.threads);
+  if (use_gpu) {
+    std::printf("    pipeline creation, not above  %9.2f (%.2f)\n", setup.median(), setup.min());
+    if (timed) {
+      double sum = 0;
+      std::printf("  GPU time by stage (timestamps):\n");
+#ifdef GPUTEX_GPU
+      for (size_t k = 0; k < stage.size(); ++k) {
+        if (stage[k].median() == 0 && stage[k].min() == 0) continue;
+        std::printf("    %-29s %9.3f (%.3f)\n", gpu::gpu_stage_name(static_cast<uint32_t>(k)),
+                    stage[k].median(), stage[k].min());
+        sum += stage[k].median();
+      }
+#endif
+      std::printf("    %-29s %9.3f\n", "sum of the medians", sum);
+    } else {
+      std::printf("  GPU time by stage: not available on this backend\n");
+    }
+  }
+  // Baseline: the library's decode to RGB (what a full bitmap decode costs).
+  for (uint32_t th : {opt.threads, 0u}) {
+    if (th == 0 && opt.threads == 0) continue;
+    Series lib;
+    uint32_t w = 0, h = 0;
+    for (int i = 0; i <= runs; ++i) {
+      double t = 0;
+      library_decode(cs, opt.reduce, th, w, h, t);
+      if (i > 0) lib.add(t);
+    }
+    std::printf("  baseline: library decode to RGB %9.2f (%.2f)   threads %s\n", lib.median(), lib.min(),
+                th == 0 ? "auto" : std::to_string(th).c_str());
+  }
+  std::printf("  data for the GPU: %.2f MB compressed texture (all mips) vs %.2f MB as RGBA8\n",
+              static_cast<double>(tex_bytes) / 1048576.0, static_cast<double>(rgba_bytes) / 1048576.0);
+  return 0;
 }
 
 #ifdef GPUTEX_GPU
@@ -431,6 +539,7 @@ int main(int argc, char *argv[]) {
   PipelineOptions opt;
   bool compare = false, do_verify = false, verify_ll = false, do_gpu_verify = false, do_gpu_fused = false,
        do_gpu_decode = false, use_gpu = false;
+  int bench_runs = 0;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     auto next           = [&]() -> std::string {
@@ -509,6 +618,8 @@ int main(int argc, char *argv[]) {
       do_gpu_fused = true;
     else if (a == "-gpu_verify_decode")
       do_gpu_decode = true;
+    else if (a == "-bench")
+      bench_runs = std::max(1, std::stoi(next()));
     else if (a == "-cpu_decode")
       opt.gpu_decode = false;
     else if (a == "-gpu")
@@ -552,6 +663,7 @@ int main(int argc, char *argv[]) {
       return rc;
     }
 
+    if (bench_runs > 0) return bench(cs, opt, use_gpu, bench_runs);
     opt.capture_pixels = compare;
     TextureResult tex;
     if (use_gpu) {

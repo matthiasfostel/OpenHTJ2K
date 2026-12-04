@@ -65,6 +65,15 @@ class Device {
   // The largest storage buffer one binding may cover (128 MB in the WebGPU baseline).
   virtual size_t max_storage_binding() const = 0;
 
+  // Optional GPU timing.  enable_timing() returns false where the backend cannot time
+  // work on the GPU.  Once enabled, the GPU time of the work recorded after set_stage(s) is
+  // added to stage s (GpuStage) when it has run; stage_ms() returns the sums since
+  // reset_timing(), in milliseconds.
+  virtual bool enable_timing() { return false; }
+  virtual void set_stage(uint32_t) {}
+  virtual void reset_timing() {}
+  virtual std::vector<double> stage_ms() const { return std::vector<double>(); }
+
   virtual BufferId create_buffer(size_t bytes, BufferKind kind)                       = 0;
   virtual void destroy_buffer(BufferId b)                                             = 0;
   virtual void write_buffer(BufferId b, size_t offset, const void *src, size_t bytes) = 0;
@@ -85,6 +94,18 @@ class Device {
   // Records a copy of whole 8-byte blocks, row-major, from a buffer into a mip level.
   virtual void copy_to_texture(BufferId src, size_t offset, TextureId dst, uint32_t mip) = 0;
 };
+
+// Stages of GPU work, for the optional timing (Device::enable_timing).
+enum GpuStage : uint32_t {
+  GPU_STAGE_UPLOAD = 0,  // host -> GPU copies (backends that stage their writes)
+  GPU_STAGE_HT,          // HT block decoding
+  GPU_STAGE_SYNTH,       // synthesis of the LL planes
+  GPU_STAGE_FUSED,       // fused regions: last levels, mips 0 and 1, block encoding
+  GPU_STAGE_COARSE,      // coarse mips: gather, downsample, encode
+  GPU_STAGE_TEXTURE,     // buffer -> texture copies
+  GPU_NUM_STAGES
+};
+const char *gpu_stage_name(uint32_t stage);
 
 // The first Vulkan device with a compute queue (a discrete GPU if there is one).
 // Returns null and sets error if Vulkan is not available.

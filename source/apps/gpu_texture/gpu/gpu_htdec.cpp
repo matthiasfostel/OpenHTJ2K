@@ -113,6 +113,7 @@ void GpuHtDecoder::decode(const open_htj2k::subband_tile &t, const GpuTile &tile
     const uint32_t params[4] = {cn, first[c], 0, 0};
     const size_t at          = dev_.uniform_alignment() * c;
     dev_.write_buffer(params_, at, params, sizeof(params));
+    dev_.set_stage(GPU_STAGE_HT);
     dev_.dispatch(pipe_,
                   {{0, params_, at, sizeof(params)},
                    {1, jobs_, 0, 0},

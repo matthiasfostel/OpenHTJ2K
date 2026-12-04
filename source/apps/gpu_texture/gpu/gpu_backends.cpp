@@ -8,6 +8,13 @@
 namespace gputex {
 namespace gpu {
 
+const char *gpu_stage_name(uint32_t stage) {
+  static const char *const names[GPU_NUM_STAGES] = {"host -> GPU copies", "HT block decoding",
+                                                    "synthesis",          "fused regions",
+                                                    "coarse mips",        "texture copies"};
+  return stage < GPU_NUM_STAGES ? names[stage] : "?";
+}
+
 std::vector<std::string> device_backends() {
   std::vector<std::string> v;
 #ifdef GPUTEX_HAVE_VULKAN

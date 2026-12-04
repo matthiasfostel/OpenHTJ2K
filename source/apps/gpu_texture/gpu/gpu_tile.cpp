@@ -119,6 +119,7 @@ void GpuTile::synthesize(uint16_t c, uint8_t top) {
     dev_.write_buffer(params_, at, &sp, sizeof(sp));
     const uint32_t w = static_cast<uint32_t>(sp.wx1 - sp.wx0), h = static_cast<uint32_t>(sp.wy1 - sp.wy0);
     if (w == 0 || h == 0) continue;
+    dev_.set_stage(GPU_STAGE_SYNTH);
     dev_.dispatch(synth_, {{0, params_, at, sizeof(sp)}, {1, cp.buf, 0, 0}}, (w + kTile - 1) / kTile,
                   (h + kTile - 1) / kTile, 1);
   }
