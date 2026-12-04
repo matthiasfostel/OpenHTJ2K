@@ -79,16 +79,11 @@ static const uint kStateWords = 1;    // unused
 static const bool kRefine     = false;
 #define HT_ENTRY ht_decode_cleanup
 #elif defined(HT_SMALL)
-// The states as bit masks, 3 words per state row (68 columns), 66 rows: sigma, ref, the
-// SigProp sign and the MagRef bit, 3.1 KB (6.5 KB in all).
-#define HT_MASKS 1
-static const uint kByteWords  = 768;  // 3 KB
-static const uint kRowBytes   = 40;   // QW + 8
-static const uint kRhoWords   = 20;   // 2 x 40 bytes
-static const uint kVnWords    = 40;   // QW + 8
-static const uint kStateWords = 1;    // unused
-static const uint kMW         = 3;    // mask words per state row
-static const uint kMaskWords  = 198;  // 66 rows
+static const uint kByteWords  = 768;   // 3 KB
+static const uint kRowBytes   = 40;    // QW + 8
+static const uint kRhoWords   = 20;    // 2 x 40 bytes
+static const uint kVnWords    = 40;    // QW + 8
+static const uint kStateWords = 1122;  // 68 x 66 bytes
 static const bool kRefine     = true;
 #define HT_ENTRY ht_decode_small
 #else
@@ -104,12 +99,6 @@ groupshared uint g_bytes[kByteWords];
 groupshared uint g_rho[kRhoWords];
 groupshared uint g_vn[kVnWords];
 groupshared uint g_st[kStateWords];
-#ifdef HT_MASKS
-groupshared uint g_msig[kMaskWords];
-groupshared uint g_mref[kMaskWords];
-groupshared uint g_msps[kMaskWords];
-groupshared uint g_mmrb[kMaskWords];
-#endif
 groupshared uint g_flag;  // status of invocation 0's passes
 
 // The block being decoded (per invocation; set before any reader runs).
@@ -327,92 +316,6 @@ uint st_get(uint i) { return (g_st[i >> 2] >> ((i & 3u) * 8u)) & 0xFFu; }
 void st_or(uint i, uint v) {
   if (v != 0u) g_st[i >> 2] |= v << ((i & 3u) * 8u);
 }
-
-// The states of state row r, column c (the sample at row r - 1, column c - 1).  Two
-// representations behind the same functions: a byte per sample (the library's layout),
-// or, in the small kernel, bit masks per row.  The masks keep what the passes read: the
-// SigProp context ORs over the neighbours their sigma bits and the AND of their ref and
-// scan bits, and since a sample's ref bit is set in the step that sets its scan bit,
-// that AND is the OR of their ref bits; pi and scan need not be kept.
-static uint g_sw;  // state row length (bytes)
-#ifdef HT_MASKS
-uint m_get(uint b, uint c, uint which) {
-  uint i = b + (c >> 5);
-  uint w = which == 0u ? g_msig[i] : which == 1u ? g_mref[i] : which == 2u ? g_msps[i] : g_mmrb[i];
-  return (w >> (c & 31u)) & 1u;
-}
-void m_set(uint r, uint c, uint which) {
-  uint i = r * kMW + (c >> 5), v = 1u << (c & 31u);
-  if (which == 1u) g_mref[i] |= v;
-  else if (which == 2u) g_msps[i] |= v;
-  else g_mmrb[i] |= v;
-}
-// Columns c .. c + 2 of row r of sigma | ref.
-uint m_three(uint r, uint c) {
-  uint i = r * kMW + (c >> 5), sh = c & 31u;
-  uint lo = g_msig[i] | g_mref[i];
-  uint hi = (c >> 5) + 1u < kMW ? (g_msig[i + 1u] | g_mref[i + 1u]) : 0u;
-  uint v  = sh == 0u ? lo : ((lo >> sh) | (hi << (32u - sh)));
-  return v & 7u;
-}
-#endif
-
-// Cleanup: sigma of 4 columns from c of state rows r (top) and r + 1 (bottom), as nibbles.
-void st_sigma4(uint r, uint c, uint top, uint bot) {
-#ifdef HT_MASKS
-  uint i = r * kMW + (c >> 5), sh = c & 31u;
-  g_msig[i] |= top << sh;
-  g_msig[i + kMW] |= bot << sh;
-  if (sh > 28u) {
-    g_msig[i + 1u] |= top >> (32u - sh);
-    g_msig[i + kMW + 1u] |= bot >> (32u - sh);
-  }
-#else
-  uint r0 = r * g_sw + c, r1 = r0 + g_sw;
-  for (uint k = 0; k < 4u; ++k) {
-    st_or(r0 + k, (top >> k) & 1u);
-    st_or(r1 + k, (bot >> k) & 1u);
-  }
-#endif
-}
-uint st_sigma(uint r, uint c) {
-#ifdef HT_MASKS
-  return m_get(r * kMW, c, 0u);
-#else
-  return st_get(r * g_sw + c) & 1u;
-#endif
-}
-uint st_ref(uint r, uint c) {
-#ifdef HT_MASKS
-  return m_get(r * kMW, c, 1u);
-#else
-  return (st_get(r * g_sw + c) >> 3) & 1u;
-#endif
-}
-// The bits the final phase applies, in the byte layout: 0 sigma, 3 ref, 5 SigProp sign,
-// 6 MagRef bit.
-uint st_final(uint r, uint c) {
-#ifdef HT_MASKS
-  uint b = r * kMW;
-  return m_get(b, c, 0u) | (m_get(b, c, 1u) << 3) | (m_get(b, c, 2u) << 5) | (m_get(b, c, 3u) << 6);
-#else
-  return st_get(r * g_sw + c);
-#endif
-}
-void st_set_sign(uint r, uint c) {
-#ifdef HT_MASKS
-  m_set(r, c, 2u);
-#else
-  st_or(r * g_sw + c, 1u << 5);
-#endif
-}
-void st_set_mr(uint r, uint c) {
-#ifdef HT_MASKS
-  m_set(r, c, 3u);
-#else
-  st_or(r * g_sw + c, 1u << 6);
-#endif
-}
 uint rho_get(uint row, uint q) {
   uint i = row * kRowBytes + q;
   return (g_rho[i >> 2] >> ((i & 3u) * 8u)) & 0xFFu;
@@ -466,27 +369,6 @@ uint calc_mbr(uint sw, uint i, uint j, uint cc) {
   mbr |= (mbr1 >> SH_REF) & (mbr1 >> SH_SCAN);
   mbr |= (mbr2 >> SH_REF) & (mbr2 >> SH_SCAN) & cc;
   return mbr & 1u;
-}
-
-// SigProp: the context of sample (i, c), not significant yet; then its scan, with the
-// magnitude bit read when the context is set (bit: 0 or 1).
-uint st_context(uint i, uint c, uint cc) {
-#ifdef HT_MASKS
-  uint m = m_three(i, c) | (m_three(i + 1u, c) & 5u);
-  if (cc != 0u) m |= m_three(i + 2u, c);
-  return m != 0u ? 1u : 0u;
-#else
-  return calc_mbr(g_sw, i, c, cc);
-#endif
-}
-void st_scanned(uint i, uint c, uint mbr, uint bit) {
-#ifdef HT_MASKS
-  if (bit != 0u) m_set(i + 1u, c + 1u, 1u);
-#else
-  uint add = 1u << SH_SCAN;
-  if (mbr != 0u) add |= (1u << SH_PI) | (bit << SH_REF);
-  st_or((i + 1u) * g_sw + c + 1u, add);
-#endif
 }
 
 // The serial passes, by invocation 0.  Returns the status bits.
@@ -556,9 +438,15 @@ uint decode_passes(HtJob j, uint sw) {
       if (refine) {
         // sigma of the 4 x 2 samples (also past the block's right and bottom edges, as
         // the library writes them)
-        uint top = ((t0 >> 4) & 1u) | (((t0 >> 6) & 1u) << 1) | (((t1 >> 4) & 1u) << 2) | (((t1 >> 6) & 1u) << 3);
-        uint bot = ((t0 >> 5) & 1u) | (((t0 >> 7) & 1u) << 1) | (((t1 >> 5) & 1u) << 2) | (((t1 >> 7) & 1u) << 3);
-        st_sigma4(2u * row + 1u, 1u + 2u * q, top, bot);
+        uint r0 = (2u * row + 1u) * sw + 1u + 2u * q, r1 = r0 + sw;
+        st_or(r0, (t0 >> 4) & 1u);
+        st_or(r0 + 1u, (t0 >> 6) & 1u);
+        st_or(r0 + 2u, (t1 >> 4) & 1u);
+        st_or(r0 + 3u, (t1 >> 6) & 1u);
+        st_or(r1, (t0 >> 5) & 1u);
+        st_or(r1 + 1u, (t0 >> 7) & 1u);
+        st_or(r1 + 2u, (t1 >> 5) & 1u);
+        st_or(r1 + 3u, (t1 >> 7) & 1u);
       }
 
       uint u_off0 = t0 & 1u, u_off1 = t1 & 1u;
@@ -649,15 +537,19 @@ uint decode_passes(HtJob j, uint sw) {
         for (uint c = j0; c < bw; ++c) {
           for (uint i = i0; i < bh; ++i) {
             uint cc  = (j.causal == 0u || i != bh - 1u) ? 1u : 0u;
+            uint si  = (i + 1u) * sw + c + 1u;
+            uint s   = st_get(si);
             uint mbr = 0;
-            if (st_sigma(i + 1u, c + 1u) == 0u) mbr = st_context(i, c, cc);
-            uint bit = mbr != 0u ? sp.bit() : 0u;
-            st_scanned(i, c, mbr, bit);
+            if (((s >> SH_SIGMA) & 1u) == 0u) mbr = calc_mbr(sw, i, c, cc);
+            uint add = 1u << SH_SCAN;
+            if (mbr != 0u) add |= (1u << SH_PI) | (sp.bit() << SH_REF);
+            st_or(si, add);
           }
         }
         for (uint c = j0; c < bw; ++c) {
           for (uint i = i0; i < bh; ++i) {
-            if (st_ref(i + 1u, c + 1u) != 0u && sp.bit() != 0u) st_set_sign(i + 1u, c + 1u);
+            uint si = (i + 1u) * sw + c + 1u;
+            if (((st_get(si) >> SH_REF) & 1u) != 0u) st_or(si, sp.bit() << SH_SPSIGN);
           }
         }
       }
@@ -670,7 +562,8 @@ uint decode_passes(HtJob j, uint sw) {
         uint bh = min(i0 + 4u, j.h);
         for (uint c = 0; c < j.w; ++c) {
           for (uint i = i0; i < bh; ++i) {
-            if (st_sigma(i + 1u, c + 1u) != 0u && mr.bit() != 0u) st_set_mr(i + 1u, c + 1u);
+            uint si = (i + 1u) * sw + c + 1u;
+            if ((st_get(si) & 1u) != 0u) st_or(si, mr.bit() << SH_MRBIT);
           }
         }
       }
@@ -708,19 +601,8 @@ void HT_ENTRY(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
   }
   for (uint i = lane; i < kRhoWords; i += kLanes) g_rho[i] = 0;
   for (uint i = lane; i < QW + 8u; i += kLanes) g_vn[i] = 0;
-  g_sw = sw;
-#ifdef HT_MASKS
-  if (refine)
-    for (uint i = lane; i < kMaskWords; i += kLanes) {
-      g_msig[i] = 0;
-      g_mref[i] = 0;
-      g_msps[i] = 0;
-      g_mmrb[i] = 0;
-    }
-#else
   if (refine)
     for (uint i = lane; i < (nst + 3u) / 4u; i += kLanes) g_st[i] = 0;
-#endif
   GroupMemoryBarrierWithGroupSync();
 
   if (lane == 0u) g_flag = decode_passes(j, sw);
@@ -737,7 +619,7 @@ void HT_ENTRY(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
       uint o = j.dst + i * j.stride + c;
       uint v = data[o];
       if (passes_on) {
-        uint s = st_final(i + 1u, c + 1u);
+        uint s = st_get((i + 1u) * sw + c + 1u);
         if (((s >> SH_REF) & 1u) != 0u) v |= (1u << pl) | (1u << (pl - 1u)) | (((s >> SH_SPSIGN) & 1u) << 31);
         if (j.passes > 2u && (s & 1u) != 0u)
           v = (v & ((0xFFFFFFFEu | ((s >> SH_MRBIT) & 1u)) << pl)) | (1u << (pl - 1u));
