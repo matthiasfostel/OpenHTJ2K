@@ -47,12 +47,16 @@ float3 px_rgb(BlockPx p, int i) { return float3(clamp255(p.r[i]), clamp255(p.g[i
 // Indices by nearest palette colour (full RGB, 4-colour mode).
 uint indices_rgb(BlockPx p, uint c0, uint c1) {
   float3 pal[4];
+  [ForceUnroll]
   for (uint k = 0; k < 4; ++k) pal[k] = float3(pal_color(c0, c1, k));
   uint bits = 0;
+  // Unrolled: arrays indexed by constants only stay in registers (else: scratch memory).
+  [ForceUnroll]
   for (int i = 0; i < 16; ++i) {
     float3 v    = px_rgb(p, i);
     float best  = 3.0e38;
     uint bk     = 0;
+    [ForceUnroll]
     for (uint k = 0; k < 4; ++k) {
       float3 d = v - pal[k];
       float e  = dot(d, d);
@@ -68,9 +72,15 @@ uint indices_rgb(BlockPx p, uint c0, uint c1) {
 
 float block_sse(BlockPx p, uint2 blk) {
   uint c0 = blk.x & 0xffff, c1 = blk.x >> 16;
+  // The palette once, picked by selects (an index from the data would put an array in memory).
+  float3 q0 = float3(pal_color(c0, c1, 0)), q1 = float3(pal_color(c0, c1, 1));
+  float3 q2 = float3(pal_color(c0, c1, 2)), q3 = float3(pal_color(c0, c1, 3));
   float e = 0.0;
+  [ForceUnroll]
   for (int i = 0; i < 16; ++i) {
-    float3 d = float3(pal_color(c0, c1, (blk.y >> (2 * i)) & 3)) - px_rgb(p, i);
+    uint k   = (blk.y >> (2 * i)) & 3;
+    float3 c = k == 0 ? q0 : (k == 1 ? q1 : (k == 2 ? q2 : q3));
+    float3 d = c - px_rgb(p, i);
     e += dot(d, d);
   }
   return e;
@@ -97,6 +107,7 @@ float bc1_try(BlockPx p, float3 a, float3 b, out uint2 blk) {
 bool ls_endpoints(BlockPx p, uint bits, out float3 e0, out float3 e1) {
   float aa = 0, ab = 0, bb = 0;
   float3 ax = float3(0, 0, 0), bx = float3(0, 0, 0);
+  [ForceUnroll]
   for (int i = 0; i < 16; ++i) {
     uint k  = (bits >> (2 * i)) & 3;
     float a = k == 0 ? 1.0 : (k == 1 ? 0.0 : (k == 2 ? 2.0 / 3.0 : 1.0 / 3.0));
@@ -134,6 +145,7 @@ float bc1_refine(BlockPx p, inout uint2 blk, float sse) {
 
 public float3 block_mean(BlockPx p) {
   float3 m = float3(0, 0, 0);
+  [ForceUnroll]
   for (int i = 0; i < 16; ++i) m += float3(p.r[i], p.g[i], p.b[i]);
   return m / 16.0;
 }
@@ -141,6 +153,7 @@ public float3 block_mean(BlockPx p) {
 public uint2 bc1_encode_reference(BlockPx p) {
   float3 m = block_mean(p);
   float3x3 cov = float3x3(0, 0, 0, 0, 0, 0, 0, 0, 0);
+  [ForceUnroll]
   for (int i = 0; i < 16; ++i) {
     float3 d = float3(p.r[i], p.g[i], p.b[i]) - m;
     cov[0] += d.x * d;
@@ -162,6 +175,7 @@ public uint2 bc1_encode_reference(BlockPx p) {
   }
   v          = normalize(v);
   float pmin = 1e30, pmax = -1e30;
+  [ForceUnroll]
   for (int i = 0; i < 16; ++i) {
     float t = dot(float3(p.r[i], p.g[i], p.b[i]) - m, v);
     pmin    = min(pmin, t);
@@ -178,6 +192,7 @@ public uint2 bc1_encode_reference(BlockPx p) {
 public uint2 bc1_encode_guided(BlockPx p, int refine_iters, bool flat) {
   float3 m = block_mean(p);
   float my = 0, ymin = p.y[0], ymax = p.y[0];
+  [ForceUnroll]
   for (int i = 0; i < 16; ++i) {
     my += p.y[i];
     ymin = min(ymin, p.y[i]);
@@ -193,6 +208,7 @@ public uint2 bc1_encode_guided(BlockPx p, int refine_iters, bool flat) {
   // The colour line parameterized by luma: each channel regressed on Y.
   float vy = 0;
   float3 cv = float3(0, 0, 0);
+  [ForceUnroll]
   for (int i = 0; i < 16; ++i) {
     float dy = p.y[i] - my;
     vy += dy * dy;
