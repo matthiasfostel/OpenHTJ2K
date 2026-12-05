@@ -79,7 +79,7 @@ FusedPass::FusedPass(Device &dev, const Options &opt) : dev_(dev), opt_(opt), ti
   const std::vector<BindingKind> fl7 = {BindingKind::Uniform,          BindingKind::StorageRead,
                                         BindingKind::StorageRead,      BindingKind::StorageRead,
                                         BindingKind::StorageReadWrite, BindingKind::StorageReadWrite,
-                                        BindingKind::StorageReadWrite};
+                                        BindingKind::StorageReadWrite, BindingKind::StorageReadWrite};
   fused_                             = dev_.create_pipeline(kernel_fused_region(), fl7);
   fenc_                              = dev_.create_pipeline(kernel_fused_encode(), fl7);
   params_                            = dev_.create_buffer(fused_slot() * kFusedSlots, BufferKind::Uniform);
@@ -97,6 +97,7 @@ FusedPass::~FusedPass() {
   if (blocks_ != UINT32_MAX) dev_.destroy_buffer(blocks_);
   if (images_ != UINT32_MAX) dev_.destroy_buffer(images_);
   if (pix_ != UINT32_MAX) dev_.destroy_buffer(pix_);
+  if (hint_ != UINT32_MAX) dev_.destroy_buffer(hint_);
   if (cparams_ != UINT32_MAX) dev_.destroy_buffer(cparams_);
 }
 
@@ -141,7 +142,10 @@ void FusedPass::start(const open_htj2k::subband_tile_component &c0, uint8_t nl) 
   pix1_              = 3 * pitch0_ * h0_;
   const size_t words = size_t{3} * pitch0_ * h0_ + size_t{3} * pitch1_ * (opt_.mips ? h1_ : 0);
   if (words > UINT32_MAX) throw std::runtime_error("image too large for 32-bit pixel offsets");
-  pix_     = dev_.create_buffer(std::max<size_t>(words, 1) * 4, BufferKind::Storage);
+  pix_ = dev_.create_buffer(std::max<size_t>(words, 1) * 4, BufferKind::Storage);
+  // The mip 0 hints between the fused kernels: 5 floats per block (when the encoder uses them).
+  hint_ =
+      dev_.create_buffer(opt_.hints ? size_t{bw0_} * bh0_ * 5 * sizeof(float) : 16, BufferKind::Storage);
   images_  = dev_.create_buffer(std::max<size_t>(img, 1) * sizeof(float), BufferKind::Storage);
   started_ = true;
 }
@@ -364,7 +368,8 @@ void FusedPass::dispatch_regions(uint32_t gy0, uint32_t n) {
                  {3, tdata(2), 0, 0},
                  {4, out_, 0, 0},
                  {5, blocks_, 0, 0},
-                 {6, pix_, 0, 0}},
+                 {6, pix_, 0, 0},
+                 {7, hint_, 0, 0}},
                 gx_, n, 1);
   if ((fp.flags & 3u) == 0) return;  // GPUTEX_NO_ENCODE
   dev_.set_stage(GPU_STAGE_ENCODE);
@@ -375,7 +380,8 @@ void FusedPass::dispatch_regions(uint32_t gy0, uint32_t n) {
                  {3, tdata(2), 0, 0},
                  {4, out_, 0, 0},
                  {5, blocks_, 0, 0},
-                 {6, pix_, 0, 0}},
+                 {6, pix_, 0, 0},
+                 {7, hint_, 0, 0}},
                 gx_, n, fp.w1 > 0 ? 2u : 1u);
 }
 

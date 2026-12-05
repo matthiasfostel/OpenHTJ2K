@@ -80,7 +80,7 @@ class FusedPass {
   std::unique_ptr<GpuHtDecoder> ht_;
   double wait_ms_  = 0;
   BufferId params_ = UINT32_MAX, out_ = UINT32_MAX, blocks_ = UINT32_MAX;
-  BufferId images_ = UINT32_MAX, cparams_ = UINT32_MAX, pix_ = UINT32_MAX;
+  BufferId images_ = UINT32_MAX, cparams_ = UINT32_MAX, pix_ = UINT32_MAX, hint_ = UINT32_MAX;
   uint32_t pitch0_ = 0, pitch1_ = 0, pix1_ = 0;  // the pixels between the fused kernels
   size_t cslot_ = 0;                             // next free slot of cparams_
   size_t fslot_ = 0;                             // next free slot of params_

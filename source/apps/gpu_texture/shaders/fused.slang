@@ -70,6 +70,10 @@ struct FusedParams {
 // words): mip 0 of component c at c * pitch0 * h0; mip 1 at pix1 + c * pitch1 * h1 (the
 // luma-like components; chroma's mip 1 is its LL plane, read straight away).
 [[vk::binding(6, 0)]] RWStructuredBuffer<uint> pix;
+// The wavelet hints of the mip 0 blocks (flag 16), 5 floats per block (e_hl, e_lh, e_hh,
+// ll_step, e_chroma; see hints()), gathered by fused_region from the subband samples it
+// has loaded anyway, for fused_encode.
+[[vk::binding(7, 0)]] RWStructuredBuffer<float> hintbuf;
 
 import bc1;
 import etc2;
@@ -78,6 +82,13 @@ static const int REGION = 32;
 static const int EXTMAX = 1600;  // (32 + 2 * 4)^2
 static const int W1BASE = 1600;  // half-resolution window, <= 22 x 22 (512 floats)
 groupshared float SW[2112];
+groupshared float HG[192];  // hints: mean |detail| one level down, per block and orientation
+groupshared float HE[320];  // hints: e_hl, e_lh, e_hh, ll_step, e_chroma per block (64 each)
+
+// The window synth() loaded last (absolute coordinates of SW[0], its size, the resolution's
+// extent), and the region, for the hints.
+static int g_sx0, g_sy0, g_sW, g_sH, g_u0, g_u1, g_v0, g_v1;
+static int g_rx0, g_ry0;
 
 static const float kAlpha = -1.586134342059924;
 static const float kBeta  = -0.052980118572961;
@@ -151,6 +162,80 @@ void lift_all(int nlines, int n, int W, int first, bool along_x, uint2 lt) {
   }
 }
 
+// Sample (bx, by) of a plane whose samples sit at (2 bx + px, 2 by + py) of the window
+// synth() loaded: from SW where the window holds it (unextended), else from the buffer.
+// The same value either way.
+float sw_or_fetch(PlaneDesc b, int bx, int by, int px, int py) {
+  int xx = 2 * bx + px, yy = 2 * by + py;
+  int qx = xx - g_sx0, qy = yy - g_sy0;
+  if (xx >= g_u0 && xx < g_u1 && yy >= g_v0 && yy < g_v1 && qx >= 0 && qy >= 0 && qx < g_sW && qy < g_sH)
+    return SW[qy * g_sW + qx];
+  return fetch(b, bx, by);
+}
+// mean_abs() of a detail band of orientation o (0 HL, 1 LH, 2 HH) of the loaded window.
+float mean_abs_sw(PlaneDesc b, int o, int x0, int x1, int y0, int y1) {
+  x0 = max(x0, b.x0);
+  y0 = max(y0, b.y0);
+  x1 = min(x1, b.x1);
+  y1 = min(y1, b.y1);
+  if (x0 >= x1 || y0 >= y1) return 0.0;
+  int px = o == 1 ? 0 : 1, py = o == 0 ? 0 : 1;
+  float s = 0.0;
+  for (int y = y0; y < y1; ++y)
+    for (int x = x0; x < x1; ++x) s += abs(sw_or_fetch(b, x, y, px, py));
+  return s / float((x1 - x0) * (y1 - y0));
+}
+// An LL sample of the loaded window (even positions), coordinates clamped to the plane.
+float ll_sw_clamped(PlaneDesc b, int x, int y) {
+  x = clamp(x, b.x0, b.x1 - 1);
+  y = clamp(y, b.y0, b.y1 - 1);
+  return sw_or_fetch(b, x, y, 0, 0);
+}
+
+// hints() for the region's mip 0 blocks, a step at a time as fused_region loads the samples,
+// with the same arithmetic in the same order:
+//   1: a luma-like component's level nl - 1 window: mean |b1| per orientation (into HG) and
+//      the LL step of its LL plane;
+//   2: its level nl window: mean |b0|, added to HE with HG as hints() adds them;
+//   3: a chroma component's level nl window: the spread of its LL plane.
+void hint_gather(uint mode, CompParams cp, uint tid) {
+  uint blk = tid % 64;
+  int ax = g_rx0 + 4 * int(blk % 8), ay = g_ry0 + 4 * int(blk / 8);
+  if (mode == 1) {
+    if (tid < 192) {
+      int o   = int(tid / 64);
+      int gx0 = (ax >> 2) - 1, gx1 = (ax >> 2) + 2, gy0 = (ay >> 2) - 1, gy1 = (ay >> 2) + 2;
+      HG[tid] = mean_abs_sw(cp.b1[o], o, gx0, gx1, gy0, gy1);
+    } else {
+      PlaneDesc L = cp.llsrc;
+      float gl    = cp.gl0;
+      int lx = clamp(ax >> 2, L.x0, L.x1 - 1), ly = clamp(ay >> 2, L.y0, L.y1 - 1);
+      float v0 = sw_or_fetch(L, lx, ly, 0, 0);
+      float m  = HE[192 + blk];
+      for (int dy = -1; dy <= 1; ++dy)
+        for (int dx = -1; dx <= 1; ++dx) m = max(m, abs(ll_sw_clamped(L, lx + dx, ly + dy) - v0) * cp.unit * gl);
+      HE[192 + blk] = m;
+    }
+  } else if (mode == 2) {
+    if (tid < 192) {
+      int o   = int(tid / 64);
+      int fx0 = (ax >> 1) - 1, fx1 = ((ax + 4) >> 1) + 1, fy0 = (ay >> 1) - 1, fy1 = ((ay + 4) >> 1) + 1;
+      HE[tid] += 0.5 * cp.unit * (mean_abs_sw(cp.b0[o], o, fx0, fx1, fy0, fy1) + HG[tid]);
+    }
+  } else if (tid < 64) {
+    PlaneDesc C = cp.llsrc;
+    float gc    = cp.gl0;
+    float mn = 3.0e38, mx = -3.0e38;
+    for (int y = (ay >> 1) - 1; y < (ay >> 1) + 3; ++y)
+      for (int x = (ax >> 1) - 1; x < (ax >> 1) + 3; ++x) {
+        float v = ll_sw_clamped(C, x, y);
+        mn      = min(mn, v);
+        mx      = max(mx, v);
+      }
+    HE[256 + blk] = max(HE[256 + blk], (mx - mn) * cp.unit * gc);
+  }
+}
+
 // The half-resolution window held in SW[W1BASE...] (an LL source for the last level).
 struct Window {
   int x0, y0, w;
@@ -161,7 +246,7 @@ struct Window {
 // window in SW[W1BASE ...] when ll_shared, else the plane ll.
 void synth(int u0, int u1, int v0, int v1, int wx0, int wx1, int wy0, int wy1, bool ll_shared, Window lw,
            PlaneDesc ll, PlaneDesc hl, PlaneDesc lh, PlaneDesc hh, uint2 lt, out int W, out int mx,
-           out int my) {
+           out int my, uint hmode, CompParams cp) {
   uint tid = lt.y * 16 + lt.x;
   bool xs = (u1 - u0) == 1;
   bool ys = (v1 - v0) == 1;
@@ -187,6 +272,19 @@ void synth(int u0, int u1, int v0, int v1, int wx0, int wx1, int wy0, int wy1, b
     SW[idx] = v;
   }
   GroupMemoryBarrierWithGroupSync();
+  if (hmode != 0) {
+    // The hints read the subband samples just loaded, before the lifting overwrites them.
+    g_sx0 = wx0 - mx;
+    g_sy0 = wy0 - my;
+    g_sW  = W;
+    g_sH  = H;
+    g_u0  = u0;
+    g_u1  = u1;
+    g_v0  = v0;
+    g_v1  = v1;
+    hint_gather(hmode, cp, tid);
+    GroupMemoryBarrierWithGroupSync();
+  }
   if (!xs) {
     lift_all(H, W, W, wx0 - mx, true, lt);
   } else if ((u0 & 1) != 0 && P.transformation == 1) {
@@ -300,6 +398,20 @@ Hints hints(int k, int ax, int ay) {
   return h;
 }
 
+// The hints of mip 0 block bi, as fused_region gathered them (hints(0, ...) of the block).
+Hints hints_mip0(uint bi) {
+  Hints h = { false, false, 0.0, 0.0, 0.0, 0.0, 0.0 };
+  if ((P.flags & 16) == 0 || int(P.nl) - 2 < 0) return h;
+  h.valid    = true;
+  h.e_hl     = hintbuf[5 * bi];
+  h.e_lh     = hintbuf[5 * bi + 1];
+  h.e_hh     = hintbuf[5 * bi + 2];
+  h.ll_step  = hintbuf[5 * bi + 3];
+  h.e_chroma = hintbuf[5 * bi + 4];
+  h.flat = (h.e_hl + h.e_lh + h.e_hh) < P.flat_thr && h.ll_step < P.flat_thr && h.e_chroma < P.flat_thr;
+  return h;
+}
+
 // Encodes a block in the selected format, as two words in file byte order.
 uint2 encode(BlockPx p, Hints h) {
   bool ref = (P.flags & 4) != 0;
@@ -327,6 +439,12 @@ void fused_region(uint3 gid : SV_GroupID, uint3 ltid : SV_GroupThreadID) {
   int m1y0 = P.R1v0 + (ry0 - P.V0) / 2;
   int m1y1 = (ry1 == P.V1) ? P.R1v1 : P.R1v0 + (ry0 - P.V0 + REGION) / 2;
   int rw = rx1 - rx0, rh = ry1 - ry0;
+  // The mip 0 hints (gathered with the synthesis when the encoder wants them).
+  uint hmode0 = (P.flags & 18u) == 18u && int(P.nl) >= 2 ? 1u : 0u;
+  g_rx0       = rx0;
+  g_ry0       = ry0;
+  for (int i = int(tid); i < 320; i += 256) HE[i] = 0.0;
+  GroupMemoryBarrierWithGroupSync();
 
   for (uint c = 0; c < P.nc; ++c) {
     CompParams cp = P.comp[c];
@@ -342,7 +460,7 @@ void fused_region(uint3 gid : SV_GroupID, uint3 ltid : SV_GroupThreadID) {
       ly0 = min(ly0, m1y0);
       ly1 = max(ly1, m1y1);
       synth(P.R1u0, P.R1u1, P.R1v0, P.R1v1, lx0, lx1, ly0, ly1, false, none, cp.llsrc, cp.b1[0], cp.b1[1],
-            cp.b1[2], ltid.xy, W, mx, my);
+            cp.b1[2], ltid.xy, W, mx, my, hmode0 != 0 ? 1u : 0u, cp);
       Window lw = {lx0, ly0, lx1 - lx0};
       for (int idx = int(tid); idx < (lx1 - lx0) * (ly1 - ly0); idx += 256) {
         int k = idx / lw.w;
@@ -364,11 +482,11 @@ void fused_region(uint3 gid : SV_GroupID, uint3 ltid : SV_GroupThreadID) {
       }
       // Level nl from the half-resolution window.
       synth(P.U0, P.U1, P.V0, P.V1, rx0, rx1, ry0, ry1, true, lw, cp.llsrc, cp.b0[0], cp.b0[1], cp.b0[2],
-            ltid.xy, W, mx, my);
+            ltid.xy, W, mx, my, hmode0 != 0 ? 2u : 0u, cp);
     } else {
       // Chroma: level nl from the full LL plane of resolution nl - 1.
       synth(P.U0, P.U1, P.V0, P.V1, rx0, rx1, ry0, ry1, false, none, cp.llsrc, cp.b0[0], cp.b0[1], cp.b0[2],
-            ltid.xy, W, mx, my);
+            ltid.xy, W, mx, my, hmode0 != 0 ? 3u : 0u, cp);
     }
     // Mip 0 pixels of this component (fp16 pairs, 32 x 32), to pix.
     for (int p = int(tid); p < 512; p += 256) {
@@ -381,6 +499,17 @@ void fused_region(uint3 gid : SV_GroupID, uint3 ltid : SV_GroupThreadID) {
       }
     }
     GroupMemoryBarrierWithGroupSync();
+  }
+  // The mip 0 hints, for fused_encode.
+  if (hmode0 != 0 && tid < 64) {
+    int tx  = rx0 - P.ox0 + 4 * int(tid % 8);
+    int ty  = ry0 - P.oy0 + 4 * int(tid / 8);
+    int txe = min(rx1 - P.ox0, int(P.w0));
+    int tye = min(ry1 - P.oy0, int(P.h0));
+    if (tx < txe && ty < tye) {
+      uint bi = uint(ty / 4) * P.bw0 + uint(tx / 4);
+      for (uint k = 0; k < 5; ++k) hintbuf[5 * bi + k] = HE[k * 64 + tid];
+    }
   }
 }
 
@@ -425,8 +554,8 @@ void fused_encode(uint3 gid : SV_GroupID, uint3 ltid : SV_GroupThreadID) {
           p.b[i]     = rgb.z;
           p.y[i]     = 0.299 * rgb.x + 0.587 * rgb.y + 0.114 * rgb.z;
         }
-        uint2 blk = encode(p, hints(0, P.ox0 + tx, P.oy0 + ty));
         uint bi   = uint(ty / 4) * P.bw0 + uint(tx / 4);
+        uint2 blk = encode(p, hints_mip0(bi));
         blocks[P.blk0 + 2 * bi]     = blk.x;
         blocks[P.blk0 + 2 * bi + 1] = blk.y;
       }
