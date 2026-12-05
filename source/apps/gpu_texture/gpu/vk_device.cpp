@@ -13,6 +13,8 @@
 #include <dlfcn.h>
 
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
@@ -205,6 +207,8 @@ class VulkanDevice final : public Device {
     check(vkAllocateCommandBuffers(device_, &cai, &ucmd_), "vkAllocateCommandBuffers");
     const char *force = std::getenv("GPUTEX_VK_STAGING");
     force_staging_    = force != nullptr && *force != 0 && *force != '0';
+    const char *trace = std::getenv("GPUTEX_TRACE");
+    trace_            = trace != nullptr && *trace != 0 && *trace != '0';
 
     const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4096},
                                           {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 16384}};
@@ -463,6 +467,7 @@ class VulkanDevice final : public Device {
     b.q_first = q_first_;
     b.q_end   = q_used_;
     b.uq      = uq_;
+    b.host_ms = trace_ ? now_ms() : 0.0;
     inflight_.push_back(b);
     cmd_       = take_cmd();
     ucmd_      = take_cmd();
@@ -470,6 +475,7 @@ class VulkanDevice final : public Device {
   }
   // flush(), then waits for every batch in flight.
   void submit() override {
+    const double wait_start = trace_ ? now_ms() : 0.0;
     flush();
     if (inflight_.empty()) return;
     std::vector<VkFence> fences;
@@ -477,6 +483,7 @@ class VulkanDevice final : public Device {
     check(
         vkWaitForFences(device_, static_cast<uint32_t>(fences.size()), fences.data(), VK_TRUE, UINT64_MAX),
         "vkWaitForFences");
+    if (trace_ && timing_ && inflight_.size() > 1) trace_batches(wait_start);
     for (const InFlight &b : inflight_) {
       if (timing_) collect_times(b);
       vkResetFences(device_, 1, &b.fence);
@@ -614,8 +621,47 @@ class VulkanDevice final : public Device {
     VkFence fence = VK_NULL_HANDLE;
     bool rec = false, up = false;
     uint32_t q_first = 0, q_end = 0;  // its work's timestamps
-    uint32_t uq = UINT32_MAX;         // its staged copies' pair of timestamps
+    uint32_t uq    = UINT32_MAX;      // its staged copies' pair of timestamps
+    double host_ms = 0;               // when it was submitted (GPUTEX_TRACE)
   };
+  static double now_ms() {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+  }
+  // GPUTEX_TRACE=1 (with timing on, as -bench sets it): for each wait on more than one
+  // batch, when each batch was submitted and when the GPU ran it, in ms from the first.
+  void trace_batches(double wait_start) {
+    const uint64_t mask = ts_bits_ >= 64 ? ~uint64_t{0} : ((uint64_t{1} << ts_bits_) - 1);
+    const double period = static_cast<double>(props_.limits.timestampPeriod) * 1e-6;
+    auto ts             = [&](uint32_t q) -> uint64_t {
+      uint64_t t = 0;
+      vkGetQueryPoolResults(device_, qpool_, q, 1, sizeof(t), &t, sizeof(t),
+                                        VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+      return t & mask;
+    };
+    uint64_t g0     = 0;
+    const double h0 = inflight_.front().host_ms;
+    std::fprintf(stderr, "trace: %zu batches, wait called at %.2f ms\n", inflight_.size(), wait_start - h0);
+    for (size_t k = 0; k < inflight_.size(); ++k) {
+      const InFlight &b = inflight_[k];
+      const bool up     = b.up && b.uq != UINT32_MAX;
+      const bool rec    = b.rec && b.q_end > b.q_first;
+      if (!up && !rec) continue;
+      const uint64_t start = up ? ts(kQueries + 2 * b.uq) : ts(b.q_first);
+      const uint64_t end   = rec ? ts(b.q_end - 1) : ts(kQueries + 2 * b.uq + 1);
+      if (k == 0) g0 = start;
+      std::vector<double> st(GPU_NUM_STAGES, 0.0);
+      if (rec)
+        for (uint32_t q = b.q_first + 1; q < b.q_end; ++q)
+          st[q_stage_[q]] += static_cast<double>((ts(q) - ts(q - 1)) & mask) * period;
+      std::fprintf(stderr, "  batch %2zu: submitted %7.2f  GPU %7.2f .. %7.2f ", k, b.host_ms - h0,
+                   static_cast<double>((start - g0) & mask) * period,
+                   static_cast<double>((end - g0) & mask) * period);
+      for (uint32_t i = 0; i < GPU_NUM_STAGES; ++i)
+        if (st[i] > 0.005) std::fprintf(stderr, " %s %.2f", gpu_stage_name(i), st[i]);
+      std::fprintf(stderr, "\n");
+    }
+  }
   // Host writes go straight into a mapped buffer only when no batch in flight may use it.
   bool direct(const Buf &b) const { return !b.staged && inflight_.empty(); }
   VkCommandBuffer take_cmd() {
@@ -879,6 +925,7 @@ class VulkanDevice final : public Device {
   VkCommandBuffer ucmd_   = VK_NULL_HANDLE;  // the batch's staged copies, run before cmd_
   bool uploading_         = false;
   bool force_staging_     = false;  // GPUTEX_VK_STAGING=1: stage every storage buffer (testing)
+  bool trace_             = false;  // GPUTEX_TRACE=1: print a timeline of the batches
   std::vector<Stage> up_;
   Stage readback_;
   uint32_t ts_bits_  = 0;
