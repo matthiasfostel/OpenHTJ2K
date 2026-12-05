@@ -156,8 +156,8 @@ void GpuTile::upload_rows(const open_htj2k::subband_tile &t) {
         const size_t first = cp.ioff[i] + skip * w;  // in int16 samples
         const int16_t *src = p.idata + skip * p.stride;
         if (first % 2 == 0) {
-          dev_.write_rows(cp.ibuf, first * sizeof(int16_t), src, w * sizeof(int16_t),
-                          size_t{p.stride} * sizeof(int16_t), rows);
+          dev_.write_new_rows(cp.ibuf, first * sizeof(int16_t), src, w * sizeof(int16_t),
+                              size_t{p.stride} * sizeof(int16_t), rows);
         } else {
           // Writes start on a word: begin with the sample before (the row above's last,
           // uploaded already, the same value).
@@ -165,8 +165,9 @@ void GpuTile::upload_rows(const open_htj2k::subband_tile &t) {
           tmp[0] = src[-static_cast<ptrdiff_t>(p.stride) + static_cast<ptrdiff_t>(w) - 1];
           for (size_t y = 0; y < rows; ++y)
             std::memcpy(&tmp[1 + y * w], src + y * p.stride, w * sizeof(int16_t));
-          dev_.write_buffer(cp.ibuf, (first - 1) * sizeof(int16_t), tmp.data(),
-                            tmp.size() * sizeof(int16_t));
+          // (The sample before is the same value: rewriting it is harmless to work in flight.)
+          dev_.write_new_rows(cp.ibuf, (first - 1) * sizeof(int16_t), tmp.data(),
+                              tmp.size() * sizeof(int16_t), tmp.size() * sizeof(int16_t), 1);
         }
         uint32_t scale;
         std::memcpy(&scale, &p.iscale, sizeof(scale));
@@ -184,8 +185,8 @@ void GpuTile::upload_rows(const open_htj2k::subband_tile &t) {
         groups += static_cast<uint32_t>((n + 511) / 512);
         int16_bytes += n * sizeof(int16_t);
       } else if (p.data != nullptr) {
-        dev_.write_rows(cp.buf, (size_t{d.offset} + skip * w) * sizeof(float), p.data + skip * p.stride,
-                        w * sizeof(float), size_t{p.stride} * sizeof(float), rows);
+        dev_.write_new_rows(cp.buf, (size_t{d.offset} + skip * w) * sizeof(float), p.data + skip * p.stride,
+                            w * sizeof(float), size_t{p.stride} * sizeof(float), rows);
         float_bytes += rows * w * sizeof(float);
       } else {
         // A plane the library did not make (subband_options::skip_unused_planes): zeros.

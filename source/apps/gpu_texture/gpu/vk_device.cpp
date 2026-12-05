@@ -207,6 +207,34 @@ class VulkanDevice final : public Device {
     check(vkAllocateCommandBuffers(device_, &cai, &ucmd_), "vkAllocateCommandBuffers");
     const char *force = std::getenv("GPUTEX_VK_STAGING");
     force_staging_    = force != nullptr && *force != 0 && *force != '0';
+    // Resizable BAR: video memory the host can map, in a heap of (nearly) all of it.  Storage
+    // buffers then go there, and the host writes uploads straight into them: no staging
+    // copies over PCIe on the GPU's time.  Without it the host-visible video memory is a
+    // 256 MB window that the rest of an application (an engine's own uploads) needs, so it is
+    // left alone.  GPUTEX_VK_BAR=0 turns this off; =force (testing) treats any mapped storage
+    // buffer as such memory.
+    {
+      const char *bar                  = std::getenv("GPUTEX_VK_BAR");
+      const bool off                   = bar != nullptr && std::strcmp(bar, "0") == 0;
+      bar_force_                       = bar != nullptr && std::strcmp(bar, "force") == 0;
+      const VkMemoryPropertyFlags dlhv = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+                                         | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+                                         | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+      bool hidden_vram = false;  // a discrete GPU: video memory the host cannot see
+      for (uint32_t i = 0; i < memprops_.memoryTypeCount; ++i) {
+        const VkMemoryPropertyFlags f = memprops_.memoryTypes[i].propertyFlags;
+        if ((f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) && !(f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
+          hidden_vram = true;
+      }
+      for (uint32_t i = 0; i < memprops_.memoryTypeCount && !off && hidden_vram; ++i) {
+        const VkMemoryType &t = memprops_.memoryTypes[i];
+        if ((t.propertyFlags & dlhv) == dlhv
+            && memprops_.memoryHeaps[t.heapIndex].size >= (VkDeviceSize{1} << 30)) {
+          bar_type_ = i;
+          break;
+        }
+      }
+    }
     const char *trace = std::getenv("GPUTEX_TRACE");
     trace_            = trace != nullptr && *trace != 0 && *trace != '0';
 
@@ -221,7 +249,10 @@ class VulkanDevice final : public Device {
     return true;
   }
 
-  std::string name() const override { return std::string("Vulkan: ") + props_.deviceName; }
+  std::string name() const override {
+    return std::string("Vulkan: ") + props_.deviceName
+           + (bar_type_ != UINT32_MAX ? " (resizable BAR: uploads straight to video memory)" : "");
+  }
   size_t max_storage_binding() const override {
     return static_cast<size_t>(props_.limits.maxStorageBufferRange);
   }
@@ -246,6 +277,20 @@ class VulkanDevice final : public Device {
                                 hv = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
                                      | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     uint32_t type = UINT32_MAX;
+    if (kind == BufferKind::Storage && bar_type_ != UINT32_MAX && !force_staging_
+        && (mr.memoryTypeBits & (1u << bar_type_))) {
+      VkMemoryAllocateInfo ai{};
+      ai.sType           = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+      ai.allocationSize  = mr.size;
+      ai.memoryTypeIndex = bar_type_;
+      if (vkAllocateMemory(device_, &ai, nullptr, &b.mem) == VK_SUCCESS) {
+        b.bar = true;  // else (out of that heap): the usual video memory, staged
+        check(vkBindBufferMemory(device_, b.buf, b.mem, 0), "vkBindBufferMemory");
+        check(vkMapMemory(device_, b.mem, 0, VK_WHOLE_SIZE, 0, &b.map), "vkMapMemory");
+        bufs_.push_back(b);
+        return static_cast<BufferId>(bufs_.size() - 1);
+      }
+    }
     if (kind == BufferKind::Storage) {
       // Storage buffers live in video memory that the host cannot see where there is
       // such memory (a discrete GPU): the kernels read them at full speed, and host writes
@@ -261,6 +306,7 @@ class VulkanDevice final : public Device {
     b.mem = allocate_type(mr.size, type);
     check(vkBindBufferMemory(device_, b.buf, b.mem, 0), "vkBindBufferMemory");
     if (!b.staged) check(vkMapMemory(device_, b.mem, 0, VK_WHOLE_SIZE, 0, &b.map), "vkMapMemory");
+    if (kind == BufferKind::Storage && !b.staged && bar_force_) b.bar = true;
     bufs_.push_back(b);
     return static_cast<BufferId>(bufs_.size() - 1);
   }
@@ -320,6 +366,24 @@ class VulkanDevice final : public Device {
       st->used = (st->used + bytes + 15) & ~size_t{15};
     }
   }
+  // The caller vouches that no work in flight touches these bytes: mapped memory (video memory
+  // behind a resizable BAR, or host memory) takes them at once.
+  void write_new_rows(BufferId id, size_t offset, const void *src, size_t row_bytes, size_t src_stride,
+                      size_t rows) override {
+    Buf &b = bufs_.at(id);
+    if (b.staged) {
+      write_rows(id, offset, src, row_bytes, src_stride, rows);
+      return;
+    }
+    if (offset + row_bytes * rows > b.size) throw std::runtime_error("write_new_rows out of range");
+    const uint8_t *s = static_cast<const uint8_t *>(src);
+    uint8_t *d       = static_cast<uint8_t *>(b.map) + offset;
+    if (src_stride == row_bytes) {
+      std::memcpy(d, s, row_bytes * rows);
+    } else {
+      for (size_t y = 0; y < rows; ++y) std::memcpy(d + y * row_bytes, s + y * src_stride, row_bytes);
+    }
+  }
   void zero_buffer(BufferId id, size_t offset, size_t bytes) override {
     Buf &b = bufs_.at(id);
     if (offset + bytes > b.size) throw std::runtime_error("zero_buffer out of range");
@@ -336,7 +400,8 @@ class VulkanDevice final : public Device {
     Buf &b = bufs_.at(id);
     if (offset + bytes > b.size) throw std::runtime_error("read_buffer out of range");
     if (bytes == 0) return;
-    if (!b.staged) {
+    // Mapped video memory is slow to read from the host (uncached): it goes through a copy too.
+    if (!b.staged && !b.bar) {
       if (!inflight_.empty()) submit();  // work in flight may still write it
       std::memcpy(dst, static_cast<const uint8_t *>(b.map) + offset, bytes);
       return;
@@ -605,6 +670,7 @@ class VulkanDevice final : public Device {
     void *map          = nullptr;
     size_t size        = 0;
     bool staged        = false;  // not host-visible: written and read through staging buffers
+    bool bar           = false;  // mapped video memory (resizable BAR): written directly, read via a copy
   };
   // A host-visible buffer for staged copies.
   struct Stage {
@@ -924,8 +990,10 @@ class VulkanDevice final : public Device {
   bool recording_         = false;
   VkCommandBuffer ucmd_   = VK_NULL_HANDLE;  // the batch's staged copies, run before cmd_
   bool uploading_         = false;
-  bool force_staging_     = false;  // GPUTEX_VK_STAGING=1: stage every storage buffer (testing)
-  bool trace_             = false;  // GPUTEX_TRACE=1: print a timeline of the batches
+  bool force_staging_     = false;       // GPUTEX_VK_STAGING=1: stage every storage buffer (testing)
+  bool bar_force_         = false;       // GPUTEX_VK_BAR=force: treat mapped storage buffers as BAR memory
+  uint32_t bar_type_      = UINT32_MAX;  // memory type of video memory behind a resizable BAR
+  bool trace_             = false;       // GPUTEX_TRACE=1: print a timeline of the batches
   std::vector<Stage> up_;
   Stage readback_;
   uint32_t ts_bits_  = 0;

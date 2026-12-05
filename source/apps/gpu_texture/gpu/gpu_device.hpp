@@ -94,6 +94,13 @@ class Device {
                   row_bytes);
     write_buffer(b, offset, tmp.data(), tmp.size());
   }
+  // write_rows() of bytes that no work started before and not yet waited for reads or writes
+  // (the caller vouches for it: new rows of a plane, say).  A backend may then put them
+  // straight into the buffer even while that work runs.  Default: write_rows().
+  virtual void write_new_rows(BufferId b, size_t offset, const void *src, size_t row_bytes,
+                              size_t src_stride, size_t rows) {
+    write_rows(b, offset, src, row_bytes, src_stride, rows);
+  }
   // Zeros bytes at offset (both multiples of 4), ordered like write_buffer.
   virtual void zero_buffer(BufferId b, size_t offset, size_t bytes) {
     const std::vector<uint8_t> zeros(std::min<size_t>(bytes, size_t{16} << 20), 0);

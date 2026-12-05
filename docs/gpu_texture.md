@@ -218,6 +218,16 @@ to mapped buffers go through staging copies while work is in flight. Textures ar
 byte-identical with and without strips (strips of 4 to 128 rows, both backends, with
 forced staging, Part 1 and HT streams, tiled and odd-sized).
 
+**Resizable BAR.** Where the host can map all of video memory (a heap of 1 GB or more
+behind a resizable BAR, on a GPU that also has video memory the host cannot see), the
+Vulkan backend puts its storage buffers there and writes the uploaded rows straight into
+them (`Device::write_new_rows`: the caller vouches that no work in flight touches those
+bytes), so the GPU spends no time on staging copies over PCIe; reads still go through a
+copy. Without it (a 256 MB BAR) nothing changes, and that small window, which an engine
+needs for its own uploads, is left alone. The device name says when it is in use;
+`GPUTEX_VK_BAR=0` turns it off, `GPUTEX_VK_BAR=force` treats mapped buffers as such memory
+(testing).
+
 **Uploading the CPU-decoded subbands.** Part 1 code-blocks (and every block with
 `-cpu_decode`) are decoded on the CPU. The pipeline asks the library for 16-bit planes
 (`subband_options::int16_planes`) and uploads those, half the bytes of floats; the
