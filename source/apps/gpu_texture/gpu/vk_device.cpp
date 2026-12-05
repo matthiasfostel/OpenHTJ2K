@@ -240,15 +240,17 @@ class VulkanDevice final : public Device {
     check(vkAllocateCommandBuffers(device_, &cai, &ucmd_), "vkAllocateCommandBuffers");
     const char *force = std::getenv("GPUTEX_VK_STAGING");
     force_staging_    = force != nullptr && *force != 0 && *force != '0';
-    // Resizable BAR: video memory the host can map, in a heap of (nearly) all of it.  Storage
-    // buffers then go there, and the host writes uploads straight into them: no staging
-    // copies over PCIe on the GPU's time.  Without it the host-visible video memory is a
-    // 256 MB window that the rest of an application (an engine's own uploads) needs, so it is
-    // left alone.  GPUTEX_VK_BAR=0 turns this off; =force (testing) treats any mapped storage
-    // buffer as such memory.
+    // Resizable BAR: video memory the host can map, in a heap of (nearly) all of it.  With
+    // GPUTEX_VK_BAR=1 the storage buffers go there and the host writes uploads straight into
+    // them: no staging copies over PCIe on the GPU's time, but on the RX 7800 XT one core
+    // writes that memory at only ~4.4 GB/s (24 MB: 5.4 ms against 1.6 ms into staging), so
+    // the GPU saves ~1.5 ms and the host spends ~3.8 ms more: an application's choice, off by
+    // default.  The 256 MB window of a GPU without resizable BAR is never used (the rest of
+    // an application, an engine's own uploads, needs it).  =force (testing) treats any mapped
+    // storage buffer as such memory.
     {
       const char *bar                  = std::getenv("GPUTEX_VK_BAR");
-      const bool off                   = bar != nullptr && std::strcmp(bar, "0") == 0;
+      const bool off                   = bar == nullptr || std::strcmp(bar, "1") != 0;
       bar_force_                       = bar != nullptr && std::strcmp(bar, "force") == 0;
       const VkMemoryPropertyFlags dlhv = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
                                          | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
