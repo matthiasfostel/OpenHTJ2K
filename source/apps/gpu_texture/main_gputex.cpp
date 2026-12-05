@@ -74,7 +74,9 @@ void usage(const char *prog) {
       "  -cpu_decode             with -gpu: decode the code-blocks on the CPU (stage 2 stays on the CPU)\n"
       "  -float_upload           with -gpu: upload CPU-decoded subbands as floats, not 16-bit integers\n"
       "  -strip_rows N           with -gpu: hand the finest levels to the GPU in strips of N rows while\n"
-      "                          the rest decodes (default 128; 0: the whole tile at once)\n",
+      "                          the rest decodes (default 128; 0: the whole tile at once)\n"
+      "  -region_batch N         with strips: run the texture regions in batches of at least N rows of\n"
+      "                          32x32 regions (default 16)\n",
       prog, prog);
 }
 
@@ -718,6 +720,8 @@ int main(int argc, char *argv[]) {
       do_gpu_decode = true;
     else if (a == "-bench")
       bench_runs = std::max(1, std::stoi(next()));
+    else if (a == "-region_batch")
+      opt.region_batch = static_cast<uint32_t>(std::stoul(next()));
     else if (a == "-strip_rows")
       opt.strip_rows = static_cast<uint32_t>(std::stoul(next()));
     else if (a == "-float_upload")

@@ -166,7 +166,10 @@ void FusedPass::tile(const open_htj2k::subband_tile &t, uint16_t nc, bool ycc) {
   if (all_synth) {
     uint32_t gy = next_gy_;
     while (gy < gy_count_ && region_ready(t, gy)) ++gy;
-    if (gy > next_gy_) {
+    // Batches of at least region_batch rows of regions (except the tile's last): a
+    // dispatch of a few rows leaves most of a large GPU idle for its last wave.
+    const uint32_t want = std::max<uint32_t>(1, opt_.region_batch);
+    if (gy > next_gy_ && (gy - next_gy_ >= want || gy == gy_count_ || t.last)) {
       dispatch_regions(next_gy_, gy - next_gy_);
       next_gy_ = gy;
     }
@@ -491,6 +494,7 @@ TextureResult run_gpu_pipeline(const std::vector<uint8_t> &codestream, const Pip
   fo.flat_threshold = opt.flat_threshold;
   fo.enc            = opt.enc;
   fo.gpu_decode     = opt.gpu_decode;
+  fo.region_batch   = opt.region_batch;
   FusedPass pass(dev, fo);
   res.stats.t_setup_ms = ms_since(t_start);
 
