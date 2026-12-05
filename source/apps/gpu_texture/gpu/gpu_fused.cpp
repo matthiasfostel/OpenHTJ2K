@@ -537,7 +537,7 @@ TextureResult run_gpu_pipeline(const std::vector<uint8_t> &codestream, const Pip
   fo.format         = opt.format;
   fo.debug_pixels   = opt.capture_pixels;
   fo.reference      = !opt.guided;
-  fo.hints          = opt.use_hints;
+  fo.hints          = opt.use_hints && (opt.format == TexFormat::ETC2 || opt.gpu_bc1_hints);
   fo.mips           = opt.mips;
   fo.flat_threshold = opt.flat_threshold;
   fo.enc            = opt.enc;

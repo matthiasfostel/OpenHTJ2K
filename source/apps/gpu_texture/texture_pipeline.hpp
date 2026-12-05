@@ -36,7 +36,11 @@ struct PipelineOptions {
   float chroma_bits_per_coef = 0.5f;
   bool guided                = true;  // guided encoders (false: reference encoders)
   bool use_hints             = true;  // wavelet hints for the guided encoders
-  float flat_threshold       = 1.0f;  // hint energy below which a block is flat (8-bit units)
+  // GPU path: BC1 uses the hints only when asked (-hints).  There they only mark flat blocks,
+  // which are rare: the texture barely changed (-0.01 dB) for up to 1.6 ms of GPU time.
+  // ETC2 keeps them: they are worth 1-2 dB to its guided encoder.
+  bool gpu_bc1_hints   = false;
+  float flat_threshold = 1.0f;  // hint energy below which a block is flat (8-bit units)
   EncodeOptions enc;
   bool mips           = true;
   uint8_t reduce      = 0;

@@ -47,6 +47,7 @@ void usage(const char *prog) {
       "  -upsample nearest|synth chroma where its finest detail was not decoded (default synth)\n"
       "  -reference              reference (full-pixel) encoders instead of the guided ones\n"
       "  -nohints                guided encoders without wavelet hints\n"
+      "  -hints                  with -gpu and BC1: use the hints (off by default there: little gain)\n"
       "  -flat F                 flat-block threshold of the hints, 8-bit units (default 1)\n"
       "  -refine N               BC1 guided: least-squares endpoint refinements (default 2)\n"
       "  -luma_indices           BC1 guided: indices from luma alone (faster, ~0.7 dB worse)\n"
@@ -685,6 +686,8 @@ int main(int argc, char *argv[]) {
       opt.guided = false;
     else if (a == "-nohints")
       opt.use_hints = false;
+    else if (a == "-hints")
+      opt.gpu_bc1_hints = true;
     else if (a == "-flat")
       opt.flat_threshold = std::stof(next());
     else if (a == "-nomips")
