@@ -76,11 +76,13 @@ FusedPass::FusedPass(Device &dev, const Options &opt) : dev_(dev), opt_(opt), ti
                                        BindingKind::StorageRead,      BindingKind::StorageRead,
                                        BindingKind::StorageReadWrite, BindingKind::StorageReadWrite};
   // ... and the pixels between the two fused kernels.
-  std::vector<BindingKind> fl7 = fl;
-  fl7.push_back(BindingKind::StorageReadWrite);
-  fused_  = dev_.create_pipeline(kernel_fused_region(), fl7);
-  fenc_   = dev_.create_pipeline(kernel_fused_encode(), fl7);
-  params_ = dev_.create_buffer(fused_slot() * kFusedSlots, BufferKind::Uniform);
+  const std::vector<BindingKind> fl7 = {BindingKind::Uniform,          BindingKind::StorageRead,
+                                        BindingKind::StorageRead,      BindingKind::StorageRead,
+                                        BindingKind::StorageReadWrite, BindingKind::StorageReadWrite,
+                                        BindingKind::StorageReadWrite};
+  fused_                             = dev_.create_pipeline(kernel_fused_region(), fl7);
+  fenc_                              = dev_.create_pipeline(kernel_fused_encode(), fl7);
+  params_                            = dev_.create_buffer(fused_slot() * kFusedSlots, BufferKind::Uniform);
   fp_.reset(new FusedParams());
   const std::vector<BindingKind> &cl = fl;
   gather_                            = dev_.create_pipeline(kernel_coarse_gather(), cl);
