@@ -53,6 +53,16 @@ before encoding. Mip 0 and mip 1 exist only per region.
   `also_decode` decodes the deferred blocks too, so a second decoder can be checked against
   the library. `openhtj2k_decoder::ht_tables()` exposes the cleanup pass's CxtVLC and UVLC
   tables.
+- `skip_unused_planes` allocates only the planes the library decodes a block into; the
+  others have `data == nullptr` (all zeros, or filled by the deferred blocks).
+- `int16_planes` keeps a plane as 16-bit integers (`subband_plane::idata`, half the memory)
+  when its quantization indices fit: no ROI shift and `M_b` ≤ 15 for 5/3, ≤ 14 for 9/7
+  (one more bit for the reconstruction mid-point). Sample = `float(idata[i]) * iscale`,
+  which is the library's float sample bit for bit: the integer has at most 15 significant
+  bits, so the conversion is exact, and the one multiply rounds as `j2k_dequant`'s does. The
+  blocks are decoded to indices (`j2k_decode_indices`, `htj2k_decode_indices`) and
+  converted with a per-sample check; a plane with a sample that does not fit is decoded
+  again into floats.
 
 ## Usage
 
@@ -169,6 +179,7 @@ cmake -B build -DOPENHTJ2K_GPUTEX_VULKAN=ON -DOPENHTJ2K_GPUTEX_WEBGPU=ON \
 open_htj2k_gputex -i in.j2c -gpu -o out.ktx   # stages 2 (HT blocks), 3 and 4 on the GPU
 open_htj2k_gputex -i in.j2c -gpu -cpu_decode -o out.ktx   # stage 2 on the CPU
 open_htj2k_gputex -i in.j2c -gpu_verify_decode   # GPU HT block decoder vs the library, bit for bit
+open_htj2k_gputex -i in.j2c -gpu_verify_int16    # 16-bit subband upload vs the library, bit for bit
 open_htj2k_gputex -i in.j2c -gpu_verify      # GPU synthesis vs the CPU reference
 open_htj2k_gputex -i in.j2c -format etc2 -gpu_verify_fused   # GPU pipeline vs CPU pipeline
 open_htj2k_gputex -i in.j2c -gpu -backend webgpu -o out.ktx   # the same through WebGPU
@@ -181,6 +192,16 @@ time of each stage, measured with Vulkan timestamp queries. Kernel compilation i
 apart. As the baseline, it times the library's own decode to RGB. On a discrete GPU, the
 Vulkan backend keeps storage buffers in video memory and writes and reads them through
 staging buffers; `GPUTEX_VK_STAGING=1` forces that path on any device (for testing).
+
+**Uploading the CPU-decoded subbands.** Part 1 code-blocks (and every block with
+`-cpu_decode`) are decoded on the CPU. The pipeline asks the library for 16-bit planes
+(`subband_options::int16_planes`) and uploads those, half the bytes of floats; the
+`expand_int16` kernel (`shaders/expand.slang`, one dispatch per component, the components
+side by side) turns them into the float planes before the HT kernel and the synthesis run.
+Planes that do not fit 16 bits go up as floats, and planes without a CPU-decoded block are
+zero-filled on the device. `-float_upload` turns the 16-bit path off. `-gpu_verify_int16`
+checks the expanded planes against the library's float planes bit for bit, and the
+textures are byte-identical with and without it on both backends.
 
 WebGPU against Vulkan, on the same device (lavapipe): every check passes on both, with the
 same numbers. The HT block decoder is bit-exact on all 45 HT conformance streams, the
@@ -246,6 +267,22 @@ Notes:
   workgroup, with its data in workgroup memory. Spreading the MagSgn step over the lanes
   (its bit offsets are a prefix sum over a row's quads) is the next step if timings call
   for it.
+
+## Timings on an RX 7800 XT
+
+2048×2048 RGB, BC1 with 12 mips, `-bench 10 -threads 8`, Vulkan, 2026-12-04 (medians, ms):
+
+| Stream | `-gpu` end to end | GPU HT decoding | `-cpu_decode` | Library decode to RGB |
+|---|---|---|---|---|
+| HT, cleanup only (q90) | 10.2 | 1.8 | ~19 | 12.1 |
+| HT, with SigProp/MagRef | 15.0 | 5.8 | ~20.5 | 13.3 |
+| HT, mosaic | 16.9 | 5.8 | ~21.5–24 | 13.4 |
+
+The rest of the GPU time is the fused regions (~4 ms) and the synthesis; the host adds the
+CPU parse (2–4 ms) and the readback (~1 ms). Decoding the HT blocks on the CPU costs only
+1–4 ms on 8 threads; `-cpu_decode` lost ~6 ms uploading 67 MB of float subbands (writing
+and the GPU copy), which the 16-bit upload halves (not yet measured on this GPU). Part 1
+streams take the `-cpu_decode` route for every block.
 
 ## Timing note
 

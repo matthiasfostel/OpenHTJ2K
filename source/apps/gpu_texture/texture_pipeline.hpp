@@ -43,6 +43,7 @@ struct PipelineOptions {
   uint32_t threads    = 1;
   bool capture_pixels = false;  // keep mip 0's pre-encode pixels (evaluation only)
   bool gpu_decode     = true;   // GPU path: decode the HT code-blocks on the GPU (stage 2)
+  bool int16_upload   = true;   // GPU path: CPU-decoded subbands go up as 16-bit integers where exact
 };
 
 // A float RGB image (0..255), for the small coarse mips.
@@ -74,6 +75,7 @@ struct PipelineStats {
   // GPU path, host side (wall clock): packing the planes for upload, writing them to the
   // device, waiting for submitted work, reading the blocks back.
   double t_host_pack_ms = 0, t_host_write_ms = 0, t_host_wait_ms = 0, t_host_readback_ms = 0;
+  size_t upload_int16_bytes = 0, upload_float_bytes = 0;  // CPU-decoded subbands sent to the GPU
 };
 
 struct TextureResult {

@@ -22,7 +22,8 @@ if(OPENHTJ2K_GPUTEX_VULKAN OR OPENHTJ2K_GPUTEX_WEBGPU)
   # <file>:<entry> of every kernel.
   set(_gputex_kernels "synth.slang:synth_level" "fused.slang:fused_region" "coarse.slang:coarse_gather"
                       "coarse.slang:coarse_downsample" "coarse.slang:coarse_encode" "ht_decode.slang:ht_decode"
-                      "ht_decode_small.slang:ht_decode_small" "ht_decode_cleanup.slang:ht_decode_cleanup")
+                      "ht_decode_small.slang:ht_decode_small" "ht_decode_cleanup.slang:ht_decode_cleanup"
+                      "expand.slang:expand_int16")
   # Shader modules the kernels import.
   set(_gputex_modules "${CMAKE_CURRENT_SOURCE_DIR}/shaders/bc1.slang" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/etc2.slang"
                       "${CMAKE_CURRENT_SOURCE_DIR}/shaders/ht_decode.slang")

@@ -68,9 +68,11 @@ void usage(const char *prog) {
       "  -gpu_verify             check the GPU synthesis kernel against the CPU reference\n"
       "  -gpu_verify_fused       check the GPU fused region kernel's pixels (mips 0, 1) against the CPU\n"
       "  -gpu_verify_decode      check the GPU HT block decoder against the library's, bit for bit\n"
+      "  -gpu_verify_int16       check the 16-bit subband upload (expanded on the GPU), bit for bit\n"
       "  -bench N                time N runs after a warm-up (with -gpu: GPU time by stage), and\n"
       "                          the library's decode to RGB as the baseline; no output files\n"
-      "  -cpu_decode             with -gpu: decode the code-blocks on the CPU (stage 2 stays on the CPU)\n",
+      "  -cpu_decode             with -gpu: decode the code-blocks on the CPU (stage 2 stays on the CPU)\n"
+      "  -float_upload           with -gpu: upload CPU-decoded subbands as floats, not 16-bit integers\n",
       prog, prog);
 }
 
@@ -269,7 +271,9 @@ int bench(const std::vector<uint8_t> &cs, const PipelineOptions &opt, bool use_g
     std::printf("    pipeline creation, not above  %9.2f (%.2f)\n", setup.median(), setup.min());
     std::printf("  host side (wall clock):\n");
     std::printf("    packing planes for upload     %9.2f (%.2f)\n", pack.median(), pack.min());
-    std::printf("    writing them to the device    %9.2f (%.2f)\n", write.median(), write.min());
+    std::printf("    writing them to the device    %9.2f (%.2f)   %.1f MB as 16-bit, %.1f MB as floats\n",
+                write.median(), write.min(), last.stats.upload_int16_bytes / 1048576.0,
+                last.stats.upload_float_bytes / 1048576.0);
     std::printf("    waiting for submitted work    %9.2f (%.2f)\n", wait.median(), wait.min());
     std::printf("    reading the blocks back       %9.2f (%.2f)\n", readback.median(), readback.min());
     if (timed) {
@@ -441,6 +445,87 @@ int gpu_verify_decode(const std::vector<uint8_t> &cs, uint8_t reduce, uint32_t t
   return mismatch == 0 ? 0 : 1;
 }
 
+// -gpu_verify_int16: the subbands the library keeps as 16-bit integers, uploaded and
+// expanded to floats on the GPU, against the library's float planes, bit for bit.
+int gpu_verify_int16(const std::vector<uint8_t> &cs, uint8_t reduce, uint32_t threads) {
+  std::string err;
+  std::unique_ptr<gpu::Device> dev = gpu::create_device(g_backend, err);
+  if (!dev) {
+    std::fprintf(stderr, "no GPU device: %s\n", err.c_str());
+    return 77;  // "skipped" for CTest
+  }
+  std::printf("device: %s\n", dev->name().c_str());
+  // The library's float planes of every tile, as the reference.
+  std::vector<std::vector<std::vector<Plane>>> ref;
+  {
+    open_htj2k::openhtj2k_decoder dec(cs.data(), cs.size(), reduce, threads);
+    dec.parse();
+    dec.invoke_subbands(nullptr, [&](const open_htj2k::subband_tile &t) {
+      ref.emplace_back();
+      for (const open_htj2k::subband_tile_component &tc : t.components) {
+        ref.back().emplace_back();
+        for (const open_htj2k::subband_plane &pl : tc.planes) {
+          const PlaneRef r = to_ref(pl);
+          Plane p(r.x0, r.y0, r.x1, r.y1);
+          for (int32_t y = r.y0; y < r.y1; ++y)
+            for (int32_t x = r.x0; x < r.x1; ++x) p.at(x, y) = r.at(x, y);
+          ref.back().back().push_back(std::move(p));
+        }
+      }
+    });
+  }
+  gpu::GpuTile tile(*dev);
+  open_htj2k::openhtj2k_decoder dec(cs.data(), cs.size(), reduce, threads);
+  dec.parse();
+  open_htj2k::subband_options so;
+  so.skip_unused_planes = true;
+  so.int16_planes       = true;
+  long long planes16 = 0, planes32 = 0, samples = 0, mismatch = 0;
+  size_t ti = 0;
+  dec.invoke_subbands(
+      nullptr,
+      [&](const open_htj2k::subband_tile &t) {
+        const uint16_t nc = static_cast<uint16_t>(t.components.size());
+        tile.upload(t, nc);
+        tile.submit();
+        for (uint16_t c = 0; c < nc; ++c) {
+          const open_htj2k::subband_tile_component &tc = t.components[c];
+          for (size_t pi = 0; pi < tc.planes.size(); ++pi) {
+            const open_htj2k::subband_plane &pl = tc.planes[pi];
+            if (pl.idata != nullptr)
+              ++planes16;
+            else if (pl.data != nullptr)
+              ++planes32;
+            const Plane g  = tile.read(pi == 0 ? tile.ll(c, 0)
+                                               : tile.band(c, static_cast<uint8_t>(1 + (pi - 1) / 3),
+                                                           static_cast<uint8_t>(1 + (pi - 1) % 3)));
+            const Plane &r = ref.at(ti).at(c).at(pi);
+            long long bad  = 0;
+            for (size_t i = 0; i < r.d.size(); ++i)
+              if (std::memcmp(&g.d[i], &r.d[i], sizeof(float)) != 0) {
+                if (mismatch + bad < 4)
+                  std::printf("  tile %zu component %u plane %zu sample %zu: GPU %g, library %g%s\n", ti, c,
+                              pi, i, g.d[i], r.d[i], pl.idata != nullptr ? " (16-bit)" : "");
+                ++bad;
+              }
+            mismatch += bad;
+            samples += static_cast<long long>(r.d.size());
+          }
+        }
+        ++ti;
+      },
+      so);
+  std::printf(
+      "gpu_verify_int16: %lld planes as 16-bit integers, %lld as floats, %lld samples, "
+      "not bit-exact: %lld\n",
+      planes16, planes32, samples, mismatch);
+  if (planes16 == 0) {
+    std::printf("no 16-bit planes to check\n");
+    return mismatch == 0 ? 77 : 1;
+  }
+  return mismatch == 0 ? 0 : 1;
+}
+
 // -gpu_verify_fused: the GPU pipeline (stages 3-4 on the GPU) against the CPU pipeline:
 // the pixels of mips 0 and 1 the encoders see, and the blocks of every mip.
 int gpu_verify_fused(const std::vector<uint8_t> &cs, const PipelineOptions &opt_in) {
@@ -547,7 +632,7 @@ int main(int argc, char *argv[]) {
   std::string in, out, ppm, original;
   PipelineOptions opt;
   bool compare = false, do_verify = false, verify_ll = false, do_gpu_verify = false, do_gpu_fused = false,
-       do_gpu_decode = false, use_gpu = false;
+       do_gpu_decode = false, do_gpu_int16 = false, use_gpu = false;
   int bench_runs = 0;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
@@ -625,10 +710,14 @@ int main(int argc, char *argv[]) {
       do_gpu_verify = true;
     else if (a == "-gpu_verify_fused")
       do_gpu_fused = true;
+    else if (a == "-gpu_verify_int16")
+      do_gpu_int16 = true;
     else if (a == "-gpu_verify_decode")
       do_gpu_decode = true;
     else if (a == "-bench")
       bench_runs = std::max(1, std::stoi(next()));
+    else if (a == "-float_upload")
+      opt.int16_upload = false;
     else if (a == "-cpu_decode")
       opt.gpu_decode = false;
     else if (a == "-gpu")
@@ -650,9 +739,10 @@ int main(int argc, char *argv[]) {
   }
   try {
     const std::vector<uint8_t> cs = read_file(in);
-    if (do_gpu_verify || do_gpu_fused || do_gpu_decode) {
+    if (do_gpu_verify || do_gpu_fused || do_gpu_decode || do_gpu_int16) {
 #ifdef GPUTEX_GPU
       if (do_gpu_decode) return gpu_verify_decode(cs, opt.reduce, opt.threads);
+      if (do_gpu_int16) return gpu_verify_int16(cs, opt.reduce, opt.threads);
       return do_gpu_fused ? gpu_verify_fused(cs, opt) : gpu_verify(cs, opt.reduce);
 #else
       std::fprintf(stderr,

@@ -29,6 +29,7 @@
 #include "subband_extract.hpp"
 
 #include <atomic>
+#include <cmath>
 #include <cstring>
 #include <exception>
 #include <memory>
@@ -79,25 +80,32 @@ struct block_scratch {
 
 struct block_job {
   j2k_codeblock *block;
-  sprec_t *dst;  // the block's top-left sample in its subband plane
+  sprec_t *dst;   // the block's top-left sample in its float subband plane, or
+  int16_t *idst;  // ... in its 16-bit plane (subband_options::int16_planes)
+  size_t off;     // of that sample in the plane
+  uint32_t plane;
 };
 
-void decode_one(const block_job &job, uint8_t ROIshift, block_scratch &s) {
-  j2k_codeblock *block         = job.block;
+// Hands the block the scratch buffers; the sizes in samples, states and contexts.
+void setup_scratch(j2k_codeblock *block, block_scratch &s, size_t &ns, size_t &nst, size_t &nctx) {
   const uint32_t QW            = round_up(block->size.x, 8U);
   const uint32_t QH            = round_up(block->size.y, 8U);
-  const size_t ns              = static_cast<size_t>(QW) * QH;
-  const size_t nst             = static_cast<size_t>(QW + 2) * (QH + 2);
-  const size_t nctx            = static_cast<size_t>(QH / 4 + 2) * (QW + 2);
+  ns                           = static_cast<size_t>(QW) * QH;
+  nst                          = static_cast<size_t>(QW + 2) * (QH + 2);
+  nctx                         = static_cast<size_t>(QH / 4 + 2) * (QW + 2);
   block->sample_buf            = s.samples.get(ns);
   block->blksampl_stride       = QW;
   block->block_states          = s.states.get(nst);
   block->blkstate_stride       = QW + 2;
   block->block_contexts        = s.contexts.get(nctx);
   block->block_contexts_stride = QW + 2;
-  block->band_buf              = job.dst;
   block->dequant_i32           = false;
+}
 
+void decode_float(j2k_codeblock *block, sprec_t *dst, uint8_t ROIshift, block_scratch &s) {
+  size_t ns, nst, nctx;
+  setup_scratch(block, s, ns, nst, nctx);
+  block->band_buf  = dst;
   const bool is_ht = (block->Cmodes & HT) >> 6;
   if (!is_ht) {
     std::memset(block->sample_buf, 0, ns * sizeof(int32_t));
@@ -111,8 +119,74 @@ void decode_one(const block_job &job, uint8_t ROIshift, block_scratch &s) {
   }
 }
 
+// The block's quantization indices into its 16-bit plane (no ROI shift), as integers i
+// with float(i) * scale equal to the library's float sample (j2k_dequant), scale being
+// 1 for the 5/3 transform and fscale_direct * 2^(30 - M_b) for the 9/7: that sample is
+// float(mag) * fscale_direct with the magnitude mag = |i| << (30 - M_b) of at most 15
+// bits, exact in a float either way.  False if a sample does not fit that form.
+bool decode_int16(j2k_codeblock *block, int16_t *dst, block_scratch &s) {
+  size_t ns, nst, nctx;
+  setup_scratch(block, s, ns, nst, nctx);
+  // An empty HT block leaves the samples as they are.
+  std::memset(block->sample_buf, 0, ns * sizeof(int32_t));
+  const bool is_ht = (block->Cmodes & HT) >> 6;
+  if (!is_ht) {
+    std::memset(block->block_contexts, 0, nctx * sizeof(uint32_t));
+    j2k_decode_indices(block, 0);
+  } else {
+    if (block->num_passes > 1) std::memset(block->block_states, 0, nst);
+    if (!htj2k_decode_indices(block)) {
+      open_htj2k::detail::fail("a code-block's data is malformed.");
+    }
+  }
+  const int32_t M_b     = block->get_Mb();
+  const uint32_t w      = block->size.x;
+  const uint32_t h      = block->size.y;
+  const uint32_t stride = block->band_stride;
+  if (block->transformation == 1) {
+    // j2k_dequant_rev_scalar: ((mag >> pLSB) ^ smask) - smask; |.| < 2^M_b.
+    if (M_b > 15) return false;
+    const int32_t pLSB = 31 - M_b;
+    for (uint32_t y = 0; y < h; ++y) {
+      const int32_t *src = block->sample_buf + static_cast<size_t>(y) * block->blksampl_stride;
+      int16_t *out       = dst + static_cast<size_t>(y) * stride;
+      for (uint32_t x = 0; x < w; ++x) {
+        const int32_t smask = src[x] >> 31;
+        const int32_t mag   = src[x] & INT32_MAX;
+        out[x]              = static_cast<int16_t>(((mag >> pLSB) ^ smask) - smask);
+      }
+    }
+    return true;
+  }
+  // The mid-point marker is at bit 30 - M_b or above: the index and it fit M_b + 1 bits.
+  if (M_b > 14) return false;
+  const int32_t sh   = 30 - M_b;
+  const uint32_t low = (1U << sh) - 1U;
+  uint32_t lost      = 0;  // bits below 30 - M_b, or a sign without a magnitude
+  for (uint32_t y = 0; y < h; ++y) {
+    const int32_t *src = block->sample_buf + static_cast<size_t>(y) * block->blksampl_stride;
+    int16_t *out       = dst + static_cast<size_t>(y) * stride;
+    for (uint32_t x = 0; x < w; ++x) {
+      const uint32_t mag = static_cast<uint32_t>(src[x]) & 0x7FFFFFFFU;
+      const int32_t q    = static_cast<int32_t>(mag >> sh);
+      const bool neg     = src[x] < 0;
+      lost |= (mag & low) | static_cast<uint32_t>(neg && q == 0);
+      out[x] = static_cast<int16_t>(neg ? -q : q);
+    }
+  }
+  return lost == 0;
+}
+
+void decode_one(const block_job &job, uint8_t ROIshift, block_scratch &s, std::atomic<bool> *bad) {
+  if (job.idst != nullptr) {
+    if (!decode_int16(job.block, job.idst, s)) bad[job.plane].store(true, std::memory_order_relaxed);
+  } else {
+    decode_float(job.block, job.dst, ROIshift, s);
+  }
+}
+
 // Decodes the jobs, on the thread pool when there is one.
-void decode_jobs(const std::vector<block_job> &jobs, uint8_t ROIshift) {
+void decode_jobs(const std::vector<block_job> &jobs, uint8_t ROIshift, std::atomic<bool> *bad) {
   if (jobs.empty()) return;
 #ifdef OPENHTJ2K_THREAD
   ThreadPool *pool = ThreadPool::get();
@@ -128,7 +202,7 @@ void decode_jobs(const std::vector<block_job> &jobs, uint8_t ROIshift) {
       try {
         for (size_t i = next.fetch_add(1); i < jobs.size(); i = next.fetch_add(1)) {
           if (failed.load(std::memory_order_relaxed)) break;
-          decode_one(jobs[i], ROIshift, s);
+          decode_one(jobs[i], ROIshift, s, bad);
         }
       } catch (...) {
         failed.store(true);
@@ -148,7 +222,7 @@ void decode_jobs(const std::vector<block_job> &jobs, uint8_t ROIshift) {
   }
 #endif
   block_scratch s;
-  for (const block_job &job : jobs) decode_one(job, ROIshift, s);
+  for (const block_job &job : jobs) decode_one(job, ROIshift, s, bad);
 }
 
 // The segment checks and lengths of the library's HT decoder (htj2k_dec_setup in
@@ -236,9 +310,22 @@ void decode_tile_subbands(j2k_tile &tile, j2k_main_header &hdr, uint16_t tile_id
   // Owns the planes until the sink returns.  32-byte aligned, as the decoder's own
   // subband buffers: the SIMD dequantizers store whole aligned vectors.
   struct aligned_free {
-    void operator()(float *p) const { aligned_mem_free(p); }
+    void operator()(void *p) const { aligned_mem_free(p); }
   };
-  std::vector<std::unique_ptr<float, aligned_free>> storage;
+  std::vector<std::unique_ptr<void, aligned_free>> storage;
+  auto alloc_zeros = [&](size_t bytes) -> void * {
+    void *p = aligned_mem_alloc(bytes, 32);
+    if (p == nullptr) open_htj2k::detail::fail("out of memory for a subband plane.");
+    std::memset(p, 0, bytes);
+    storage.emplace_back(p);
+    return p;
+  };
+  // A float plane: the block decoders store whole groups of rows and columns (code-block
+  // sizes rounded up to 8), so it gets that much slack below and to the right.
+  auto float_plane = [&](const subband_plane &pl) {
+    const size_t n = static_cast<size_t>(pl.stride) * (round_up(pl.y1 - pl.y0, 8U) + 8U) + 64U;
+    return static_cast<float *>(alloc_zeros(n * sizeof(float)));
+  };
   std::vector<block_job> jobs;
 
   for (uint16_t c = 0; c < NC; ++c) {
@@ -290,23 +377,17 @@ void decode_tile_subbands(j2k_tile &tile, j2k_main_header &hdr, uint16_t tile_id
         pl.x1          = sb->get_pos1().x;
         pl.y1          = sb->get_pos1().y;
         pl.stride      = sb->stride;
-        // The block decoders store whole groups of rows and columns (code-block sizes
-        // rounded up to 8), so the plane gets that much slack below and to the right.
-        const size_t n = static_cast<size_t>(pl.stride) * (round_up(pl.y1 - pl.y0, 8U) + 8U) + 64U;
+        // 16-bit planes: see decode_int16.
+        const bool use16 = options.int16_planes && ROIshift == 0
+                           && (stc.transformation == 1 ? sb->M_b <= 15 : sb->M_b <= 14);
         float *data    = nullptr;
-        auto allocate  = [&]() {
-          data = static_cast<float *>(aligned_mem_alloc(n * sizeof(float), 32));
-          if (data == nullptr) open_htj2k::detail::fail("out of memory for a subband plane.");
-          std::memset(data, 0, n * sizeof(float));
-          storage.emplace_back(data);
-        };
-        // Without skip_unused_planes every plane exists; with it, a plane is made when the
-        // first code-block to decode into it turns up.
-        if (!options.skip_unused_planes) allocate();
+        int16_t *idata = nullptr;
+        // Without skip_unused_planes or int16_planes every plane exists; with them, a plane
+        // is made when the first code-block to decode into it turns up.
+        if (!options.skip_unused_planes && !use16) data = float_plane(pl);
         const size_t plane_index = stc.planes.size();
         pl.data                  = data;
         stc.planes.push_back(pl);
-
         // Code-blocks of this subband, in every precinct.
         const uint32_t np = res->npw * res->nph;
         for (uint32_t p = 0; p < np; ++p) {
@@ -356,16 +437,49 @@ void decode_tile_subbands(j2k_tile &tile, j2k_main_header &hdr, uint16_t tile_id
                 if (!options.also_decode) continue;
               }
             }
-            if (data == nullptr) {
-              allocate();
-              stc.planes[plane_index].data = data;
+            subband_plane &spl = stc.planes[plane_index];
+            if (use16) {
+              if (idata == nullptr) {
+                idata = static_cast<int16_t *>(
+                    alloc_zeros(static_cast<size_t>(pl.stride) * (pl.y1 - pl.y0) * sizeof(int16_t)));
+                spl.idata = idata;
+                // j2k_dequant's fscale_direct, times 2^(30 - M_b) for the index units.
+                if (stc.transformation == 1) {
+                  spl.iscale = 1.0f;
+                } else {
+                  float fscale = block->stepsize;
+                  fscale *= static_cast<float>(1 << FRACBITS);
+                  fscale /= (static_cast<float>(1 << (31 - sb->M_b)));
+                  spl.iscale = std::ldexp(fscale, 30 - sb->M_b);
+                }
+              }
+              jobs.push_back({block, nullptr, idata + off, off, static_cast<uint32_t>(plane_index)});
+              continue;
             }
-            jobs.push_back({block, data + off});
+            if (data == nullptr) {
+              data     = float_plane(pl);
+              spl.data = data;
+            }
+            jobs.push_back({block, data + off, nullptr, off, static_cast<uint32_t>(plane_index)});
           }
         }
       }
     }
-    decode_jobs(jobs, ROIshift);
+    std::unique_ptr<std::atomic<bool>[]> bad(new std::atomic<bool>[stc.planes.size()]);
+    for (size_t i = 0; i < stc.planes.size(); ++i) bad[i].store(false);
+    decode_jobs(jobs, ROIshift, bad.get());
+    // A 16-bit plane with a sample that does not fit: its blocks again, into floats.
+    std::vector<block_job> redo;
+    for (size_t i = 0; i < stc.planes.size(); ++i) {
+      if (!bad[i].load()) continue;
+      subband_plane &spl = stc.planes[i];
+      float *data        = float_plane(spl);
+      spl.data           = data;
+      spl.idata          = nullptr;
+      for (const block_job &j : jobs)
+        if (j.plane == i) redo.push_back({j.block, data + j.off, nullptr, j.off, j.plane});
+    }
+    decode_jobs(redo, ROIshift, bad.get());
     jobs.clear();
   }
   if (!out.ht_blocks.empty()) out.ht_data.resize(out.ht_data.size() + 8, 0);

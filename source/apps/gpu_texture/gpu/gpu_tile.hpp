@@ -38,6 +38,8 @@ class GpuTile {
   // Uploads every subband of the tile's first nc components and reserves a plane for
   // every resolution 1..nl of each.  zero: the subbands hold nothing yet (every coded
   // block is decoded on the GPU), so they are zeroed on the device instead of uploaded.
+  // Planes the library keeps as 16-bit integers (subband_plane::idata) go up as such and
+  // are expanded to floats on the GPU (shaders/expand.slang), recorded here.
   void upload(const open_htj2k::subband_tile &t, uint16_t nc, bool zero = false);
   // Records the synthesis of resolutions 1..top of component c.
   void synthesize(uint16_t c, uint8_t top);
@@ -45,6 +47,8 @@ class GpuTile {
   void submit() { dev_.submit(); }
   // Host time spent in upload(), since construction (wall clock, ms).
   double pack_ms = 0, write_ms = 0;
+  // Bytes of subband samples uploaded as floats and as 16-bit integers, since construction.
+  size_t float_bytes = 0, int16_bytes = 0;
 
   const PlaneDesc &ll(uint16_t c, uint8_t r) const { return comps_[c].ll[r]; }
   // Orientation o = SUBBAND_HL, LH or HH of resolution r >= 1.
@@ -58,14 +62,18 @@ class GpuTile {
  private:
   struct Comp {
     TileComp tc;
-    BufferId buf = UINT32_MAX;
-    size_t cap   = 0;
+    BufferId buf  = UINT32_MAX;
+    size_t cap    = 0;
+    BufferId ibuf = UINT32_MAX;  // the 16-bit planes
+    size_t icap   = 0;
     std::vector<PlaneDesc> ll;     // resolution r = 0..nl
     std::vector<PlaneDesc> bands;  // [3 r + o - 1]
   };
   Device &dev_;
-  PipelineId synth_;
-  BufferId params_   = UINT32_MAX;
+  PipelineId synth_, expand_;
+  BufferId xplanes_   = UINT32_MAX;  // the expand kernel's plane lists, one per component
+  size_t xplanes_cap_ = 0;
+  BufferId params_    = UINT32_MAX;
   size_t params_cap_ = 0, params_used_ = 0;
   uint16_t nc_ = 0;
   std::vector<Comp> comps_;  // grows, never shrinks: the buffers are reused tile to tile

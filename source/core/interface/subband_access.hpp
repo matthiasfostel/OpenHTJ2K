@@ -77,6 +77,11 @@ struct subband_plane {
   uint32_t x0, y0, x1, y1;
   uint32_t stride;
   const float *data;
+  // With subband_options::int16_planes, a plane may hold 16-bit integers instead (then
+  // data == nullptr): sample = float(idata[i]) * iscale, the library's float sample bit
+  // for bit.  Same layout and stride as data.
+  const int16_t *idata;
+  float iscale;
 };
 
 // The subbands of one tile-component.
@@ -135,6 +140,13 @@ struct subband_options {
   // (every plane, when every block is deferred) have data == nullptr: their samples are
   // all zero, or come from the deferred blocks.  Saves allocating and zeroing them.
   bool skip_unused_planes = false;
+  // Keep the planes that allow it as 16-bit integers (subband_plane::idata), half the
+  // memory of floats: those without an ROI shift whose quantization indices fit, with the
+  // reconstruction mid-point of the irreversible transform (M_b <= 15 for the 5/3
+  // transform, <= 14 for the 9/7).  A plane with a sample that does not fit after all is
+  // decoded again, into floats.  Planes without a code-block to decode have neither
+  // data nor idata, as with skip_unused_planes.
+  bool int16_planes = false;
 };
 
 // The tables of the HT cleanup pass decoder: the CxtVLC tables of the initial and the

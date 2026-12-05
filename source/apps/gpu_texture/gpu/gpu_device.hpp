@@ -120,6 +120,7 @@ class Device {
 // Stages of GPU work, for the optional timing (Device::enable_timing).
 enum GpuStage : uint32_t {
   GPU_STAGE_UPLOAD = 0,  // host -> GPU copies (backends that stage their writes)
+  GPU_STAGE_EXPAND,      // 16-bit subbands to floats
   GPU_STAGE_HT,          // HT block decoding
   GPU_STAGE_SYNTH,       // synthesis of the LL planes
   GPU_STAGE_FUSED,       // fused regions: last levels, mips 0 and 1, block encoding

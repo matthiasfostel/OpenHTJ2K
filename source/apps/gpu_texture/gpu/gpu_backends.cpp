@@ -9,9 +9,10 @@ namespace gputex {
 namespace gpu {
 
 const char *gpu_stage_name(uint32_t stage) {
-  static const char *const names[GPU_NUM_STAGES] = {"host -> GPU copies", "HT block decoding",
-                                                    "synthesis",          "fused regions",
-                                                    "coarse mips",        "texture copies"};
+  static const char *const names[GPU_NUM_STAGES] = {"host -> GPU copies", "16-bit subbands to floats",
+                                                    "HT block decoding",  "synthesis",
+                                                    "fused regions",      "coarse mips",
+                                                    "texture copies"};
   return stage < GPU_NUM_STAGES ? names[stage] : "?";
 }
 

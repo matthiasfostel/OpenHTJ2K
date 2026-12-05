@@ -410,7 +410,8 @@ TextureResult run_gpu_pipeline(const std::vector<uint8_t> &codestream, const Pip
   size_t accepted  = 0;  // code-blocks of the current tile the library is asked to decode
   open_htj2k::subband_options so;
   so.defer_ht           = opt.gpu_decode;
-  so.skip_unused_planes = true;  // planes without CPU-decoded blocks are zeroed on the GPU
+  so.skip_unused_planes = true;              // planes without CPU-decoded blocks are zeroed on the GPU
+  so.int16_planes       = opt.int16_upload;  // expanded to floats on the GPU
   dec.invoke_subbands(
       [&](const open_htj2k::subband_codeblock_info &i) {
         ++res.stats.cblk_total;
@@ -469,11 +470,13 @@ TextureResult run_gpu_pipeline(const std::vector<uint8_t> &codestream, const Pip
     dev.destroy_texture(tex);
     res.uploaded = true;
   }
-  res.stats.t_host_pack_ms  = pass.gpu_tile().pack_ms;
-  res.stats.t_host_write_ms = pass.gpu_tile().write_ms;
-  res.stats.t_host_wait_ms  = pass.wait_ms();
-  res.stats.t_total_ms      = ms_since(t_start) - res.stats.t_setup_ms;
-  res.stats.t_decode_ms     = res.stats.t_total_ms - sink_ms - res.stats.t_deferred_ms;
+  res.stats.t_host_pack_ms     = pass.gpu_tile().pack_ms;
+  res.stats.t_host_write_ms    = pass.gpu_tile().write_ms;
+  res.stats.upload_int16_bytes = pass.gpu_tile().int16_bytes;
+  res.stats.upload_float_bytes = pass.gpu_tile().float_bytes;
+  res.stats.t_host_wait_ms     = pass.wait_ms();
+  res.stats.t_total_ms         = ms_since(t_start) - res.stats.t_setup_ms;
+  res.stats.t_decode_ms        = res.stats.t_total_ms - sink_ms - res.stats.t_deferred_ms;
   return res;
 }
 

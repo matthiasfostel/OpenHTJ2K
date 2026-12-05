@@ -79,6 +79,15 @@ foreach(_bp IN LISTS _GT_BACKENDS)
                COMMAND open_htj2k_gputex -backend ${_be} -i ${_s} -gpu_verify_decode -threads 4)
       set_tests_properties(gputex_${_pfx}_decode_${_n} PROPERTIES SKIP_RETURN_CODE 77)
     endforeach()
+    # The 16-bit subband upload (shaders/expand.slang) against the library's float planes,
+    # bit for bit: Part 1 and HT, 9/7 and 5/3, planes that stay floats beside them.
+    foreach(_s ${_GT_DIR}/p0_04.j2k ${_GT_DIR}/ds0_hm_06_b11.j2k ${_GT_DIR}/ds0_ht_05_b11.j2k
+               ${_GT_DIR}/ds1_ht_05_b11.j2k ${_GT_DIR}/u10_part15_lossless.j2c ${_GT_DIR}/kodim23_mono.j2c)
+      get_filename_component(_n "${_s}" NAME_WE)
+      add_test(NAME gputex_${_pfx}_int16_${_n}
+               COMMAND open_htj2k_gputex -backend ${_be} -i ${_s} -gpu_verify_int16 -threads 4)
+      set_tests_properties(gputex_${_pfx}_int16_${_n} PROPERTIES SKIP_RETURN_CODE 77)
+    endforeach()
     # End to end on the GPU, writing the KTX file.  Without a device this fails (it is not a
     # verification mode), so it runs only where the Vulkan loader finds one: skip on exit 77
     # is not available here; the test is labelled for selection instead.
