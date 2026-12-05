@@ -309,8 +309,9 @@ Notes:
 With 16 threads the CPU decodes HT blocks faster than the GPU kernel (whose serial
 passes leave it latency-bound), and with the strips the CPU work overlaps the GPU's. So
 `-gpu` now decodes HT blocks on the CPU when it has 4 or more threads, and on the GPU
-otherwise (`-cpu_decode` / `-gpu_decode` force one; the threshold of 4 is a guess, still
-to be checked on few threads). The strips default to 512 rows and the region batches to
+otherwise (`-cpu_decode` / `-gpu_decode` force one). On the HT mosaic the GPU wins with 1
+or 2 threads (15.6 ms against 33.6 and 18.7) and the CPU from 4 (11.5 against 16.4; 10.3
+against 16.1 with 8). The strips default to 512 rows and the region batches to
 16 rows: on these two files the sweep over 128/256/512 rows and 8/16/32-row batches put
 512 rows best or level, and the batch sizes within noise of each other.
 
