@@ -11,7 +11,8 @@ namespace gpu {
 
 KernelCode kernel_synth_level();
 KernelCode kernel_fused_region();
-KernelCode kernel_fused_encode();
+KernelCode kernel_fused_encode_bc1();
+KernelCode kernel_fused_encode_etc2();
 KernelCode kernel_coarse_gather();
 KernelCode kernel_coarse_downsample();
 KernelCode kernel_coarse_encode();

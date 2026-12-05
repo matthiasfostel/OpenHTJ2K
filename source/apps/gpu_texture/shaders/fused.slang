@@ -413,15 +413,31 @@ Hints hints_mip0(uint bi) {
 }
 
 // Encodes a block in the selected format, as two words in file byte order.
+// fused_encode_bc1.slang and fused_encode_etc2.slang compile this file again with ENC_BC1 or
+// ENC_ETC2: an encode kernel with one encoder is smaller and needs fewer registers (with
+// both, the unrolled BC1 encoder slowed the ETC2 one down).
+#if defined(ENC_BC1)
+  #define ENC_ENTRY fused_encode_bc1
+#elif defined(ENC_ETC2)
+  #define ENC_ENTRY fused_encode_etc2
+#else
+  #define ENC_ENTRY fused_encode
+#endif
 uint2 encode(BlockPx p, Hints h) {
   bool ref = (P.flags & 4) != 0;
+#if !defined(ENC_BC1)
   if ((P.flags & 8) != 0) {
     if (ref) return etc2_encode_reference(p);
     return etc2_encode_guided(p, h.valid, h.flat, h.e_hl, h.e_lh, h.e_hh, (P.flags & 32) != 0, (P.flags & 64) != 0,
                               P.planar_energy);
   }
+#endif
+#if !defined(ENC_ETC2)
   if (ref) return bc1_encode_reference(p);
   return bc1_encode_guided(p, int(P.refine), h.valid && h.flat);
+#else
+  return uint2(0, 0);
+#endif
 }
 
 [shader("compute")]
@@ -519,7 +535,7 @@ void fused_region(uint3 gid : SV_GroupID, uint3 ltid : SV_GroupThreadID) {
 // fused_region has 256 invocations for at most 80 blocks).
 [shader("compute")]
 [numthreads(64, 1, 1)]
-void fused_encode(uint3 gid : SV_GroupID, uint3 ltid : SV_GroupThreadID) {
+void ENC_ENTRY(uint3 gid : SV_GroupID, uint3 ltid : SV_GroupThreadID) {
   uint tid = ltid.x;
   int rx0  = P.U0 + int(gid.x) * REGION;
   int ry0  = P.V0 + (int(gid.y) + int(P.gy0)) * REGION;

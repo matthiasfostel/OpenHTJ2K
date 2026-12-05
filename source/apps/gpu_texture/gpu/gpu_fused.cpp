@@ -81,8 +81,9 @@ FusedPass::FusedPass(Device &dev, const Options &opt) : dev_(dev), opt_(opt), ti
                                         BindingKind::StorageReadWrite, BindingKind::StorageReadWrite,
                                         BindingKind::StorageReadWrite, BindingKind::StorageReadWrite};
   fused_                             = dev_.create_pipeline(kernel_fused_region(), fl7);
-  fenc_                              = dev_.create_pipeline(kernel_fused_encode(), fl7);
-  params_                            = dev_.create_buffer(fused_slot() * kFusedSlots, BufferKind::Uniform);
+  fenc_                              = dev_.create_pipeline(
+      opt_.format == TexFormat::ETC2 ? kernel_fused_encode_etc2() : kernel_fused_encode_bc1(), fl7);
+  params_ = dev_.create_buffer(fused_slot() * kFusedSlots, BufferKind::Uniform);
   fp_.reset(new FusedParams());
   const std::vector<BindingKind> &cl = fl;
   gather_                            = dev_.create_pipeline(kernel_coarse_gather(), cl);
