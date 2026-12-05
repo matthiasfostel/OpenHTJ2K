@@ -9,6 +9,9 @@
 // visible system memory - correct, not fastest); one queue; one batch in flight.
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
+#if defined(__SSE2__) || defined(_M_X64)
+  #include <emmintrin.h>
+#endif
 
 #include <dlfcn.h>
 
@@ -97,6 +100,36 @@ void check(VkResult r, const char *what) {
 
 VkFormat vk_format(BlockFormat f) {
   return f == BlockFormat::BC1_RGB ? VK_FORMAT_BC1_RGB_UNORM_BLOCK : VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK;
+}
+
+// Copies n bytes with streaming (non-temporal) stores where the CPU has them: for
+// write-combined memory, which ordinary stores fill a few bytes at a time.
+inline void copy_streaming(uint8_t *d, const uint8_t *s, size_t n) {
+#if defined(__SSE2__) || defined(_M_X64)
+  const size_t head = std::min<size_t>(n, (16 - (reinterpret_cast<uintptr_t>(d) & 15)) & 15);
+  std::memcpy(d, s, head);
+  d += head;
+  s += head;
+  n -= head;
+  for (; n >= 64; n -= 64, d += 64, s += 64) {
+    const __m128i a = _mm_loadu_si128(reinterpret_cast<const __m128i *>(s));
+    const __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i *>(s + 16));
+    const __m128i c = _mm_loadu_si128(reinterpret_cast<const __m128i *>(s + 32));
+    const __m128i e = _mm_loadu_si128(reinterpret_cast<const __m128i *>(s + 48));
+    _mm_stream_si128(reinterpret_cast<__m128i *>(d), a);
+    _mm_stream_si128(reinterpret_cast<__m128i *>(d + 16), b);
+    _mm_stream_si128(reinterpret_cast<__m128i *>(d + 32), c);
+    _mm_stream_si128(reinterpret_cast<__m128i *>(d + 48), e);
+  }
+  for (; n >= 16; n -= 16, d += 16, s += 16)
+    _mm_stream_si128(reinterpret_cast<__m128i *>(d), _mm_loadu_si128(reinterpret_cast<const __m128i *>(s)));
+#endif
+  std::memcpy(d, s, n);
+}
+inline void streaming_fence() {
+#if defined(__SSE2__) || defined(_M_X64)
+  _mm_sfence();
+#endif
 }
 
 class VulkanDevice final : public Device {
@@ -378,7 +411,11 @@ class VulkanDevice final : public Device {
     if (offset + row_bytes * rows > b.size) throw std::runtime_error("write_new_rows out of range");
     const uint8_t *s = static_cast<const uint8_t *>(src);
     uint8_t *d       = static_cast<uint8_t *>(b.map) + offset;
-    if (src_stride == row_bytes) {
+    if (b.bar) {
+      // Write-combined video memory: streaming stores fill whole lines for the PCIe writes.
+      for (size_t y = 0; y < rows; ++y) copy_streaming(d + y * row_bytes, s + y * src_stride, row_bytes);
+      streaming_fence();
+    } else if (src_stride == row_bytes) {
       std::memcpy(d, s, row_bytes * rows);
     } else {
       for (size_t y = 0; y < rows; ++y) std::memcpy(d + y * row_bytes, s + y * src_stride, row_bytes);
