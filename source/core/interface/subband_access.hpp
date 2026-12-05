@@ -160,8 +160,10 @@ struct subband_options {
   // calls, except that a 16-bit plane can turn into a float one (idata == nullptr, data
   // set): the rows handed over before hold the same values.  ht_blocks and ht_data hold
   // the deferred blocks of the current step only.  strip_plane(component, resolution):
-  // whether that resolution's planes go in strips (null: all of them).  Steps with
-  // nothing to decode are left out.
+  // whether that resolution's planes go in strips (null: all of them).  A plane with
+  // deferred HT blocks (defer_ht) goes whole, in step 0.  Steps with nothing to decode are
+  // left out.  The code-blocks are decoded in step order without a pause between steps:
+  // the thread pool goes on with the next step while the sink runs.
   uint32_t strip_rows = 0;
   std::function<bool(uint16_t, uint8_t)> strip_plane;
 };

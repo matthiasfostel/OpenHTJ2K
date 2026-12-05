@@ -66,7 +66,10 @@ before encoding. Mip 0 and mip 1 exist only per region.
 - `strip_rows` hands a tile over in steps: first the planes `strip_plane(component,
   resolution)` leaves out, complete, then the others in strips of that many rows of the
   finest resolution, top to bottom. Every call carries the same planes; `y_done` says how
-  many rows of each are final, and `ht_blocks` holds the step's deferred blocks.
+  many rows of each are final, and `ht_blocks` holds the step's deferred blocks. A plane
+  with deferred HT blocks goes whole in step 0 (the GPU decodes all of them at once; in
+  strips its HT kernel ran 4× slower). The thread pool decodes the blocks in step order
+  without stopping between steps, so the sink overlaps the next step's decoding.
 
 ## Usage
 

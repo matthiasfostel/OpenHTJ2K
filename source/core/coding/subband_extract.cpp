@@ -178,54 +178,6 @@ bool decode_int16(j2k_codeblock *block, int16_t *dst, block_scratch &s) {
   return lost == 0;
 }
 
-void decode_one(const block_job &job, uint8_t ROIshift, block_scratch &s, std::atomic<bool> *bad) {
-  if (job.idst != nullptr) {
-    if (!decode_int16(job.block, job.idst, s)) bad[job.plane].store(true, std::memory_order_relaxed);
-  } else {
-    decode_float(job.block, job.dst, ROIshift, s);
-  }
-}
-
-// Decodes the jobs, on the thread pool when there is one.
-void decode_jobs(const std::vector<block_job> &jobs, uint8_t ROIshift, std::atomic<bool> *bad) {
-  if (jobs.empty()) return;
-#ifdef OPENHTJ2K_THREAD
-  ThreadPool *pool = ThreadPool::get();
-  if (pool != nullptr && pool->num_threads() > 1 && jobs.size() > 1) {
-    const size_t workers = std::min(jobs.size(), static_cast<size_t>(pool->num_threads()));
-    std::atomic<size_t> next{0};
-    std::atomic<int> pending{static_cast<int>(workers)};
-    std::atomic<bool> failed{false};
-    std::exception_ptr first_error;
-    std::atomic<bool> error_taken{false};
-    auto work = [&]() {
-      block_scratch s;
-      try {
-        for (size_t i = next.fetch_add(1); i < jobs.size(); i = next.fetch_add(1)) {
-          if (failed.load(std::memory_order_relaxed)) break;
-          decode_one(jobs[i], ROIshift, s, bad);
-        }
-      } catch (...) {
-        failed.store(true);
-        if (!error_taken.exchange(true)) first_error = std::current_exception();
-      }
-      pending.fetch_sub(1, std::memory_order_release);
-    };
-    // The pool's tasks hold a small capture: hand them a pointer to the worker.
-    auto *work_ptr = &work;
-    for (size_t w = 1; w < workers; ++w) pool->push([work_ptr]() { (*work_ptr)(); });
-    work();
-    while (pending.load(std::memory_order_acquire) > 0) {
-      if (!pool->try_run_one()) std::this_thread::yield();
-    }
-    if (first_error) std::rethrow_exception(first_error);
-    return;
-  }
-#endif
-  block_scratch s;
-  for (const block_job &job : jobs) decode_one(job, ROIshift, s, bad);
-}
-
 // The segment checks and lengths of the library's HT decoder (htj2k_dec_setup in
 // ht_block_decoding.cpp), without its warnings: a block that fails them is left to the
 // library, which reports it.  False also for a block with only placeholder passes.
@@ -510,8 +462,19 @@ void decode_tile_subbands(j2k_tile &tile, j2k_main_header &hdr, uint16_t tile_id
     }
   }
 
-  // The first row of every plane that a later step still writes: rows_from[step][gplane].
   const size_t NP = prefs.size();
+  if (strips && !defers.empty()) {
+    // A plane with deferred HT blocks goes whole, in step 0: the caller writes those
+    // blocks itself, and they should not wait for (or be overwritten by) its strips.
+    std::vector<uint8_t> whole(NP, 0);
+    for (const step_defer &d : defers) whole[d.gplane] = 1;
+    for (step_job &j : jobs)
+      if (whole[j.gplane]) j.step = 0;
+    for (step_defer &d : defers) d.step = 0;
+    num_steps = 1;
+    for (const step_job &j : jobs) num_steps = std::max(num_steps, j.step + 1);
+  }
+  // The first row of every plane that a step writes: first_row[step * NP + gplane].
   std::vector<uint32_t> first_row(num_steps * NP, UINT32_MAX);
   for (const step_job &j : jobs) {
     uint32_t &v = first_row[j.step * NP + j.gplane];
@@ -525,45 +488,118 @@ void decode_tile_subbands(j2k_tile &tile, j2k_main_header &hdr, uint16_t tile_id
   for (size_t i = 0; i < NP; ++i) bad[i].store(false);
   std::vector<uint8_t> was_bad(NP, 0);
 
-  std::vector<block_job> todo;
-  for (uint32_t s = 0; s < num_steps; ++s) {
-    const bool last = s + 1 == num_steps;
-    // Decode the step's blocks, plane by plane in the order of the components (the
-    // ROI shift belongs to the component).
-    bool any = false;
-    for (uint16_t c = 0; c < NC; ++c) {
-      todo.clear();
-      uint8_t roi = 0;
-      for (const step_job &j : jobs)
-        if (j.step == s && prefs[j.gplane].c == c) {
-          todo.push_back(j.job);
-          roi = j.ROIshift;
-        }
-      if (todo.empty()) continue;
-      any = true;
-      // decode_jobs flags planes by their index within the component.
-      std::atomic<bool> *cbad = bad.get();
-      size_t base             = 0;
-      while (prefs[base].c != c) ++base;
-      decode_jobs(todo, roi, cbad + base);
-      // A 16-bit plane with a sample that does not fit: every block decoded into it so
-      // far, again, into floats (the rows handed over already hold the same values).
-      todo.clear();
-      for (size_t i = base; i < NP && prefs[i].c == c; ++i) {
-        if (!bad[i].load() || was_bad[i]) continue;
-        was_bad[i]         = 1;
-        subband_plane &spl = out.components[c].planes[prefs[i].pi];
-        float *data        = float_plane(spl);
-        spl.data           = data;
-        spl.idata          = nullptr;
-        for (step_job &j : jobs) {
-          if (j.gplane != i) continue;
-          j.job.dst  = data + j.job.off;
-          j.job.idst = nullptr;
-          if (j.step <= s) todo.push_back(j.job);
+  // The blocks in the order of their steps, decoded by the thread pool without a pause
+  // between the steps: the sink of step s runs here as soon as step s is decoded, while
+  // the workers go on with the next.
+  std::vector<size_t> order(jobs.size());
+  for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+  std::stable_sort(order.begin(), order.end(),
+                   [&](size_t x, size_t y) { return jobs[x].step < jobs[y].step; });
+  std::unique_ptr<std::atomic<size_t>[]> remaining(new std::atomic<size_t>[num_steps]);
+  for (uint32_t t = 0; t < num_steps; ++t) remaining[t].store(0);
+  for (const step_job &j : jobs) remaining[j.step].fetch_add(1);
+  std::atomic<size_t> next{0};
+  std::atomic<bool> failed{false};
+  std::atomic<bool> error_taken{false};
+  std::exception_ptr first_error;
+  auto run_job = [&](size_t i, block_scratch &sc) {
+    const step_job &j = jobs[order[i]];
+    try {
+      if (!failed.load(std::memory_order_relaxed)) {
+        if (j.job.idst != nullptr) {
+          if (!decode_int16(j.job.block, j.job.idst, sc))
+            bad[j.gplane].store(true, std::memory_order_relaxed);
+        } else {
+          decode_float(j.job.block, j.job.dst, j.ROIshift, sc);
         }
       }
-      decode_jobs(todo, roi, cbad + base);
+    } catch (...) {
+      failed.store(true);
+      if (!error_taken.exchange(true)) first_error = std::current_exception();
+    }
+    remaining[j.step].fetch_sub(1, std::memory_order_acq_rel);
+  };
+  std::atomic<int> pending{0};
+  auto work = [&]() {
+    block_scratch sc;
+    for (size_t i = next.fetch_add(1); i < order.size(); i = next.fetch_add(1)) run_job(i, sc);
+    pending.fetch_sub(1, std::memory_order_release);
+  };
+#ifdef OPENHTJ2K_THREAD
+  ThreadPool *pool = ThreadPool::get();
+#endif
+  // Waits for the workers, also when the sink or a block throws.
+  struct join_guard {
+    std::atomic<int> &pending;
+    std::atomic<bool> &failed;
+    bool done;
+    join_guard(std::atomic<int> &p, std::atomic<bool> &f) : pending(p), failed(f), done(false) {}
+    void join() {
+      while (pending.load(std::memory_order_acquire) > 0) {
+#ifdef OPENHTJ2K_THREAD
+        ThreadPool *p = ThreadPool::get();
+        if (p == nullptr || !p->try_run_one()) std::this_thread::yield();
+#else
+        std::this_thread::yield();
+#endif
+      }
+      done = true;
+    }
+    ~join_guard() {
+      if (!done) {
+        failed.store(true);
+        join();
+      }
+    }
+  } guard(pending, failed);
+  auto *work_ptr = &work;
+#ifdef OPENHTJ2K_THREAD
+  if (pool != nullptr && pool->num_threads() > 1 && order.size() > 1) {
+    const size_t workers = std::min(order.size(), static_cast<size_t>(pool->num_threads())) - 1;
+    pending.store(static_cast<int>(workers));
+    for (size_t w = 0; w < workers; ++w) pool->push([work_ptr]() { (*work_ptr)(); });
+  }
+#endif
+  block_scratch main_scratch;
+
+  for (uint32_t s = 0; s < num_steps; ++s) {
+    const bool last = s + 1 == num_steps;
+    // The step's blocks: help with the queue until they are all decoded.  (Not
+    // try_run_one: it could start a worker here, which would run to the end.)
+    while (remaining[s].load(std::memory_order_acquire) > 0) {
+      const size_t i = next.fetch_add(1);
+      if (i < order.size()) {
+        run_job(i, main_scratch);
+      } else {
+        std::this_thread::yield();
+      }
+    }
+    if (first_error) std::rethrow_exception(first_error);
+    bool any = false;
+    for (const step_job &j : jobs)
+      if (j.step == s) {
+        any = true;
+        break;
+      }
+    // A 16-bit plane with a sample that does not fit: its blocks again, into floats -
+    // when it is found, every one so far (the rows handed over already hold the same
+    // values); afterwards each step's (the workers still write them as 16 bits, unused).
+    for (size_t i = 0; i < NP; ++i) {
+      if (!bad[i].load()) continue;
+      const bool now     = !was_bad[i];
+      subband_plane &spl = out.components[prefs[i].c].planes[prefs[i].pi];
+      if (now) {
+        was_bad[i] = 1;
+        spl.data   = float_plane(spl);
+        spl.idata  = nullptr;
+      }
+      for (const step_job &j : jobs) {
+        if (j.gplane != i || (now ? j.step > s : j.step != s)) continue;
+        block_job b = j.job;
+        b.dst       = const_cast<float *>(spl.data) + b.off;
+        b.idst      = nullptr;
+        decode_float(b.block, b.dst, j.ROIshift, main_scratch);
+      }
     }
     // The step's HT blocks.
     out.ht_blocks.clear();
@@ -595,6 +631,8 @@ void decode_tile_subbands(j2k_tile &tile, j2k_main_header &hdr, uint16_t tile_id
     out.last = last;
     sink(out);
   }
+  guard.join();
+  if (first_error) std::rethrow_exception(first_error);
 }
 
 }  // namespace open_htj2k
