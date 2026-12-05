@@ -540,6 +540,7 @@ void fused_encode(uint3 gid : SV_GroupID, uint3 ltid : SV_GroupThreadID) {
       int tye = min(ry1 - P.oy0, int(P.h0));
       if (tx < txe && ty < tye) {
         BlockPx p;
+        [ForceUnroll]
         for (int i = 0; i < 16; ++i) {
           int px   = min(tx + (i & 3), txe - 1);  // texture coordinates, edges replicated
           int py   = min(ty + (i >> 2), tye - 1);
@@ -567,6 +568,7 @@ void fused_encode(uint3 gid : SV_GroupID, uint3 ltid : SV_GroupThreadID) {
       int sye = min(m1y1 - P.oy1, int(P.h1));
       if (tx < sxe && ty < sye) {
         BlockPx p;
+        [ForceUnroll]
         for (int i = 0; i < 16; ++i) {
           int x    = min(tx + (i & 3), sxe - 1) + P.ox1;  // absolute, edges replicated
           int y    = min(ty + (i >> 2), sye - 1) + P.oy1;

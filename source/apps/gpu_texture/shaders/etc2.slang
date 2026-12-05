@@ -47,6 +47,7 @@ float etc_sse(BlockPx p, uint hi, uint lo) {
                     expand6(int((lo >> 19) & 63)));
       int3 V = int3(expand6(int((lo >> 13) & 63)), expand7(int((lo >> 6) & 127)), expand6(int(lo & 63)));
       float e = 0.0;
+      [ForceUnroll]
       for (int i = 0; i < 16; ++i) {
         int x = i & 3, y = i >> 2;
         int3 v = clamp((x * (H - O) + y * (V - O) + 4 * O + 2) >> 2, int3(0, 0, 0), int3(255, 255, 255));
@@ -58,44 +59,92 @@ float etc_sse(BlockPx p, uint hi, uint lo) {
     base[0] = int3(expand5(c.x), expand5(c.y), expand5(c.z));
     base[1] = int3(expand5(c.x + d.x), expand5(c.y + d.y), expand5(c.z + d.z));
   }
-  int t[2] = { int((hi >> 5) & 7), int((hi >> 2) & 7) };
+  int t0 = int((hi >> 5) & 7), t1 = int((hi >> 2) & 7);
   float e = 0.0;
+  // Unrolled: the pixel arrays are indexed by constants only (else they go to scratch memory).
+  [ForceUnroll]
   for (int i = 0; i < 16; ++i) {
     int x = i & 3, y = i >> 2;
     int pi  = 4 * x + y;
     int idx = int((((lo >> (16 + pi)) & 1) << 1) | ((lo >> pi) & 1));
-    int s   = sub_of(flip, i);
-    int m   = etc_mod(t[s], idx);
-    int3 v  = clamp(base[s] + int3(m, m, m), int3(0, 0, 0), int3(255, 255, 255));
+    bool s1 = sub_of(flip, i) != 0;
+    int m   = etc_mod(s1 ? t1 : t0, idx);
+    int3 v  = clamp((s1 ? base[1] : base[0]) + int3(m, m, m), int3(0, 0, 0), int3(255, 255, 255));
     float3 dd = float3(v) - px_rgb_c(p, i);
     e += dot(dd, dd);
   }
   return e;
 }
 
-// Best table of sub-block s for a base colour; sets the pixels' index bits in lo.  With
+// The 8 pixels of sub-block s for a flip bit, in increasing (row-major) order: their clamped
+// colours, unclamped colours, luma and index bit positions (ETC pixel order, column-major).
+// Unrolled with selects between constant indices, so that the pixel arrays stay in registers.
+struct SubPx {
+  float3 c[8];
+  float3 raw[8];
+  float y[8];
+  int pi[8];
+};
+SubPx sub_pixels(BlockPx p, int flip, int s) {
+  SubPx q;
+  [ForceUnroll]
+  for (int j = 0; j < 8; ++j) {
+    const int a = (j >> 1) * 4 + (j & 1);  // flip 0: columns 0..1 (s = 0) or 2..3 (s = 1)
+    const int b = j;                       // flip 1: rows 0..1 (s = 0) or 2..3 (s = 1)
+    float3 r00 = float3(p.r[a], p.g[a], p.b[a]), r01 = float3(p.r[a + 2], p.g[a + 2], p.b[a + 2]);
+    float3 r10 = float3(p.r[b], p.g[b], p.b[b]), r11 = float3(p.r[b + 8], p.g[b + 8], p.b[b + 8]);
+    float y00 = p.y[a], y01 = p.y[a + 2], y10 = p.y[b], y11 = p.y[b + 8];
+    int i00 = a, i01 = a + 2, i10 = b, i11 = b + 8;
+    float3 raw;
+    float yy;
+    int i;
+    if (flip != 0) {
+      raw = s != 0 ? r11 : r10;
+      yy  = s != 0 ? y11 : y10;
+      i   = s != 0 ? i11 : i10;
+    } else {
+      raw = s != 0 ? r01 : r00;
+      yy  = s != 0 ? y01 : y00;
+      i   = s != 0 ? i01 : i00;
+    }
+    q.raw[j] = raw;
+    q.c[j]   = float3(clamp255(raw.x), clamp255(raw.y), clamp255(raw.z));
+    q.y[j]   = yy;
+    q.pi[j]  = 4 * (i & 3) + (i >> 2);
+  }
+  return q;
+}
+
+// Best table of a sub-block for a base colour; sets the pixels' index bits in lo.  With
 // by_luma the fit uses luma alone (an ETC modifier moves the ICT luma by exactly itself).
-int fit_subblock(BlockPx p, int flip, int s, int3 base, bool by_luma, inout uint lo) {
+int fit_subblock(SubPx q, int3 base, bool by_luma, inout uint lo) {
   float ybase   = 0.299 * float(base.x) + 0.587 * float(base.y) + 0.114 * float(base.z);
   float best    = 3.0e38;
   int best_t    = 0;
   uint best_bits = 0;
   for (int t = 0; t < 8; ++t) {
+    // The table's four colours (they do not depend on the pixel).
+    float3 cand[4];
+    int mod[4];
+    [ForceUnroll]
+    for (int k = 0; k < 4; ++k) {
+      mod[k]  = etc_mod(t, k);
+      cand[k] = float3(clamp(base + int3(mod[k], mod[k], mod[k]), int3(0, 0, 0), int3(255, 255, 255)));
+    }
     float err = 0.0;
     uint bits = 0;
-    for (int i = 0; i < 16; ++i) {
-      if (sub_of(flip, i) != s) continue;
+    [ForceUnroll]
+    for (int j = 0; j < 8; ++j) {
       float be = 3.0e38;
       int bk   = 0;
+      [ForceUnroll]
       for (int k = 0; k < 4; ++k) {
-        int m = etc_mod(t, k);
         float e;
         if (by_luma) {
-          float d = p.y[i] - (ybase + float(m));
+          float d = q.y[j] - (ybase + float(mod[k]));
           e       = d * d;
         } else {
-          float3 v  = float3(clamp(base + int3(m, m, m), int3(0, 0, 0), int3(255, 255, 255)));
-          float3 dd = v - px_rgb_c(p, i);
+          float3 dd = cand[k] - q.c[j];
           e         = dot(dd, dd);
         }
         if (e < be) {
@@ -104,8 +153,7 @@ int fit_subblock(BlockPx p, int flip, int s, int3 base, bool by_luma, inout uint
         }
       }
       err += be;
-      int pi = 4 * (i & 3) + (i >> 2);  // ETC pixel order: column-major
-      bits |= (uint(bk >> 1) << (16 + pi)) | (uint(bk & 1) << pi);
+      bits |= (uint(bk >> 1) << (16 + q.pi[j])) | (uint(bk & 1) << q.pi[j]);
     }
     if (err < best) {
       best      = err;
@@ -117,17 +165,18 @@ int fit_subblock(BlockPx p, int flip, int s, int3 base, bool by_luma, inout uint
   return best_t;
 }
 
-float3 sub_mean(BlockPx p, int flip, int s) {
+float3 sub_mean(SubPx q) {
   float3 m = float3(0, 0, 0);
-  for (int i = 0; i < 16; ++i)
-    if (sub_of(flip, i) == s) m += float3(p.r[i], p.g[i], p.b[i]);
+  [ForceUnroll]
+  for (int j = 0; j < 8; ++j) m += q.raw[j];
   return m / 8.0;
 }
 
 // ETC1-style block (differential, or individual where the delta does not fit; try_both:
 // also the individual mode when the differential one fits).  Returns the squared error.
 float encode_etc1(BlockPx p, int flip, bool by_luma, bool try_both, out uint2 blk) {
-  float3 m0 = sub_mean(p, flip, 0), m1 = sub_mean(p, flip, 1);
+  SubPx q0 = sub_pixels(p, flip, 0), q1 = sub_pixels(p, flip, 1);
+  float3 m0 = sub_mean(q0), m1 = sub_mean(q1);
   int3 a = int3(quant(m0.x, 31), quant(m0.y, 31), quant(m0.z, 31));
   int3 b = int3(quant(m1.x, 31), quant(m1.y, 31), quant(m1.z, 31));
   int3 d = b - a;
@@ -141,8 +190,8 @@ float encode_etc1(BlockPx p, int flip, bool by_luma, bool try_both, out uint2 bl
     uint lo = 0;
     int3 b0 = int3(expand5(a.x), expand5(a.y), expand5(a.z));
     int3 b1 = int3(expand5(b.x), expand5(b.y), expand5(b.z));
-    int t0  = fit_subblock(p, flip, 0, b0, by_luma, lo);
-    int t1  = fit_subblock(p, flip, 1, b1, by_luma, lo);
+    int t0  = fit_subblock(q0, b0, by_luma, lo);
+    int t1  = fit_subblock(q1, b1, by_luma, lo);
     hi |= (uint(t0) << 5) | (uint(t1) << 2);
     float e = etc_sse(p, hi, lo);
     if (e < best) {
@@ -157,8 +206,8 @@ float encode_etc1(BlockPx p, int flip, bool by_luma, bool try_both, out uint2 bl
     hi |= (uint(c0.x) << 28) | (uint(c1.x) << 24) | (uint(c0.y) << 20) | (uint(c1.y) << 16) | (uint(c0.z) << 12)
           | (uint(c1.z) << 8);
     uint lo = 0;
-    int t0  = fit_subblock(p, flip, 0, int3(expand4(c0.x), expand4(c0.y), expand4(c0.z)), by_luma, lo);
-    int t1  = fit_subblock(p, flip, 1, int3(expand4(c1.x), expand4(c1.y), expand4(c1.z)), by_luma, lo);
+    int t0  = fit_subblock(q0, int3(expand4(c0.x), expand4(c0.y), expand4(c0.z)), by_luma, lo);
+    int t1  = fit_subblock(q1, int3(expand4(c1.x), expand4(c1.y), expand4(c1.z)), by_luma, lo);
     hi |= (uint(t0) << 5) | (uint(t1) << 2);
     float e = etc_sse(p, hi, lo);
     if (e < best) {
@@ -174,6 +223,7 @@ float encode_planar(BlockPx p, out uint2 blk) {
   // Normal equations of the basis (1 - x/4 - y/4, x/4, y/4), the same for every channel.
   float3x3 M   = float3x3(0, 0, 0, 0, 0, 0, 0, 0, 0);
   float3 rhs_r = float3(0, 0, 0), rhs_g = float3(0, 0, 0), rhs_b = float3(0, 0, 0);
+  [ForceUnroll]
   for (int i = 0; i < 16; ++i) {
     float x = float(i & 3), y = float(i >> 2);
     float3 a = float3(1.0 - x / 4.0 - y / 4.0, x / 4.0, y / 4.0);
@@ -230,12 +280,16 @@ public uint2 etc2_encode_guided(BlockPx p, bool hint_valid, bool flat, float e_h
     flip = e_lh > e_hl ? 1 : 0;
   } else {
     float v[2] = { 0.0, 0.0 };
+    [ForceUnroll]
     for (int f = 0; f < 2; ++f)
+      [ForceUnroll]
       for (int s = 0; s < 2; ++s) {
         float my = 0.0;
+        [ForceUnroll]
         for (int i = 0; i < 16; ++i)
           if (sub_of(f, i) == s) my += p.y[i];
         my /= 8.0;
+        [ForceUnroll]
         for (int i = 0; i < 16; ++i)
           if (sub_of(f, i) == s) v[f] += (p.y[i] - my) * (p.y[i] - my);
       }
