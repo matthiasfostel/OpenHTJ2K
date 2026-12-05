@@ -45,7 +45,7 @@ struct FusedParams {
   int R1u0, R1u1, R1v0, R1v1;  // resolution nl - 1 of the tile
   int ox0, oy0, ox1, oy1;      // texture origins (absolute coordinates of texel 0) of mips 0 and 1
   uint w0, h0, w1, h1;         // sizes of mips 0 and 1
-  uint nc, ycc, transformation, pad0;
+  uint nc, ycc, transformation, gy0;  // gy0: the dispatch's first row of regions
   uint out0, out1, pad1, pad2;  // float offsets of the mip 0 and mip 1 debug images
   uint flags;                   // 1: debug images, 2: blocks, 4: reference encoder, 8: ETC2 (else BC1),
                                 // 16: wavelet hints, 32: ETC2 luma fit, 64: ETC2 both flips
@@ -309,7 +309,7 @@ uint2 encode(BlockPx p, Hints h) {
 void fused_region(uint3 gid : SV_GroupID, uint3 ltid : SV_GroupThreadID) {
   uint tid = ltid.y * 16 + ltid.x;
   int rx0  = P.U0 + int(gid.x) * REGION;
-  int ry0  = P.V0 + int(gid.y) * REGION;
+  int ry0  = P.V0 + (int(gid.y) + int(P.gy0)) * REGION;
   if (rx0 >= P.U1 || ry0 >= P.V1) return;  // the same for the whole workgroup
   int rx1 = min(rx0 + REGION, P.U1);
   int ry1 = min(ry0 + REGION, P.V1);

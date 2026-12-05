@@ -13,8 +13,6 @@
 namespace gputex {
 namespace gpu {
 
-namespace {
-
 // Mirrors of the shader's structures (std140).
 struct CompParams {
   PlaneDesc llsrc;
@@ -33,7 +31,7 @@ struct FusedParams {
   int32_t R1u0, R1u1, R1v0, R1v1;
   int32_t ox0, oy0, ox1, oy1;
   uint32_t w0, h0, w1, h1;
-  uint32_t nc, ycc, transformation, pad0;
+  uint32_t nc, ycc, transformation, gy0;  // gy0: the dispatch's first row of regions
   uint32_t out0, out1, pad1, pad2;
   uint32_t flags, bw0, bw1, refine;
   uint32_t blk0, blk1, pad3, pad4;
@@ -42,6 +40,8 @@ struct FusedParams {
 };
 static_assert(sizeof(CompParams) == 12 * 32, "CompParams layout");
 static_assert(sizeof(FusedParams) == 3 * sizeof(CompParams) + 144, "FusedParams layout");
+
+namespace {
 
 struct CoarseParams {
   PlaneDesc ll[3];
@@ -58,6 +58,7 @@ struct CoarseParams {
 static_assert(sizeof(CoarseParams) == 256, "CoarseParams layout");
 
 constexpr int32_t kRegion     = 32;
+constexpr size_t kFusedSlots  = 64;   // fused parameter slots per tile (dispatches of region rows)
 constexpr size_t kCoarseSlots = 160;  // parameter slots: per tile, or for finish()
 
 using Clock = std::chrono::steady_clock;
@@ -69,11 +70,12 @@ double ms_since(Clock::time_point t) {
 
 FusedPass::FusedPass(Device &dev, const Options &opt) : dev_(dev), opt_(opt), tile_(dev) {
   // Parameters, the tile's three component buffers, the output, the blocks.
-  const std::vector<BindingKind> fl  = {BindingKind::Uniform,          BindingKind::StorageRead,
-                                        BindingKind::StorageRead,      BindingKind::StorageRead,
-                                        BindingKind::StorageReadWrite, BindingKind::StorageReadWrite};
-  fused_                             = dev_.create_pipeline(kernel_fused_region(), fl);
-  params_                            = dev_.create_buffer(sizeof(FusedParams), BufferKind::Uniform);
+  const std::vector<BindingKind> fl = {BindingKind::Uniform,          BindingKind::StorageRead,
+                                       BindingKind::StorageRead,      BindingKind::StorageRead,
+                                       BindingKind::StorageReadWrite, BindingKind::StorageReadWrite};
+  fused_                            = dev_.create_pipeline(kernel_fused_region(), fl);
+  params_                           = dev_.create_buffer(fused_slot() * kFusedSlots, BufferKind::Uniform);
+  fp_.reset(new FusedParams());
   const std::vector<BindingKind> &cl = fl;
   gather_                            = dev_.create_pipeline(kernel_coarse_gather(), cl);
   downsample_                        = dev_.create_pipeline(kernel_coarse_downsample(), cl);
@@ -128,7 +130,62 @@ void FusedPass::start(const open_htj2k::subband_tile_component &c0, uint8_t nl) 
   started_            = true;
 }
 
-void FusedPass::tile(const open_htj2k::subband_tile &t, uint16_t nc, bool ycc, bool all_deferred) {
+void FusedPass::tile(const open_htj2k::subband_tile &t, uint16_t nc, bool ycc) {
+  if (!tile_open_) open_tile(t, nc, ycc);
+  // Stage 2 and the uploads: the rows that became final, then the HT code-blocks the
+  // library deferred in this step (their rows are among them).
+  tile_.upload_rows(t);
+  if (!t.ht_blocks.empty()) {
+    if (!opt_.gpu_decode) throw std::runtime_error("deferred HT code-blocks without gpu_decode");
+    if (!ht_) ht_.reset(new GpuHtDecoder(dev_));
+    ht_->decode(t, tile_, nc_);
+  }
+  // Stage 3: the full LL planes the regions start from, once their subbands are final;
+  // then the coarse mips' share of the tile (they read those LL planes).
+  const uint8_t nl = nl_;
+  bool all_synth   = true;
+  for (uint16_t c = 0; c < nc_; ++c) {
+    if (synth_done_[c]) continue;
+    const bool luma_like = !ycc_ || c == 0;
+    const uint8_t top    = static_cast<uint8_t>(luma_like ? nl - 2 : nl - 1);
+    bool ready           = true;
+    for (const open_htj2k::subband_plane &p : t.components[c].planes)
+      if (p.resolution <= top && p.y_done < p.y1) ready = false;
+    if (ready) {
+      tile_.synthesize(c, top);
+      synth_done_[c] = 1;
+    } else {
+      all_synth = false;
+    }
+  }
+  if (all_synth && !coarse_done_) {
+    gather_coarse(nc_, ycc_);
+    coarse_done_ = true;
+  }
+  // Stage 4: the rows of regions whose subbands are final, halos included.
+  if (all_synth) {
+    uint32_t gy = next_gy_;
+    while (gy < gy_count_ && region_ready(t, gy)) ++gy;
+    if (gy > next_gy_) {
+      dispatch_regions(next_gy_, gy - next_gy_);
+      next_gy_ = gy;
+    }
+  }
+  if (!t.last) {
+    dev_.flush();  // the GPU works on it while the library decodes the next strip
+    return;
+  }
+  if (next_gy_ != gy_count_ || !coarse_done_) throw std::runtime_error("a tile's regions were left out");
+  // The tile's buffers are reused by the next tile.
+  const auto t_wait = Clock::now();
+  tile_.submit();
+  wait_ms_ += ms_since(t_wait);
+  if (ht_) ht_->check();
+  cslot_     = 0;
+  tile_open_ = false;
+}
+
+void FusedPass::open_tile(const open_htj2k::subband_tile &t, uint16_t nc, bool ycc) {
   if (t.components.size() < nc) throw std::runtime_error("tile without all components");
   const open_htj2k::subband_tile_component &c0 = t.components[0];
   const uint8_t nl                             = c0.num_levels;
@@ -148,23 +205,29 @@ void FusedPass::tile(const open_htj2k::subband_tile &t, uint16_t nc, bool ycc, b
       throw std::runtime_error(
           "components differ in geometry, levels or wavelet (subsampling unsupported)");
   }
+  // No plane holds CPU-decoded data (every block is deferred to the GPU, or none is
+  // coded): the subbands are zeroed on the device in one go.
+  bool none = true;
+  for (uint16_t c = 0; c < nc; ++c)
+    for (const open_htj2k::subband_plane &p : t.components[c].planes)
+      if (p.data != nullptr || p.idata != nullptr) none = false;
+  tile_.layout(t, nc, none);
+  nc_  = nc;
+  ycc_ = ycc;
+  synth_done_.assign(nc, 0);
+  coarse_done_ = false;
+  next_gy_     = 0;
+  fslot_       = 0;
+  tile_open_   = true;
 
-  // Stage 2: the HT code-blocks the library deferred, into the uploaded planes.
-  tile_.upload(t, nc, all_deferred && opt_.gpu_decode);
-  if (!t.ht_blocks.empty()) {
-    if (!opt_.gpu_decode) throw std::runtime_error("deferred HT code-blocks without gpu_decode");
-    if (!ht_) ht_.reset(new GpuHtDecoder(dev_));
-    ht_->decode(t, tile_, nc);
-  }
-  // Stage 3: the full LL planes the regions start from.
-  FusedParams fp{};
+  FusedParams &fp = *fp_;
+  fp              = FusedParams{};
   for (uint16_t c = 0; c < nc; ++c) {
     const bool luma_like = !ycc || c == 0;
     const uint8_t top    = static_cast<uint8_t>(luma_like ? nl - 2 : nl - 1);
-    tile_.synthesize(c, top);
-    const TileComp &tc = tile_.comp(c);
-    CompParams &cp     = fp.comp[c];
-    cp.llsrc           = tile_.ll(c, top);
+    const TileComp &tc   = tile_.comp(c);
+    CompParams &cp       = fp.comp[c];
+    cp.llsrc             = tile_.ll(c, top);
     for (uint8_t o = 1; o <= 3; ++o) {
       cp.b1[o - 1] = tile_.band(c, static_cast<uint8_t>(nl - 1), o);
       cp.b0[o - 1] = tile_.band(c, nl, o);
@@ -188,7 +251,8 @@ void FusedPass::tile(const open_htj2k::subband_tile &t, uint16_t nc, bool ycc, b
       cp.gl1  = tc.ll_gain(static_cast<uint8_t>(nl - 2));
     }
   }
-  // Stage 4: the regions.
+
+  // Stage 4 parameters.
   fp.U0             = U0;
   fp.U1             = static_cast<int32_t>(c0.res_x1[nl]);
   fp.V0             = V0;
@@ -221,26 +285,60 @@ void FusedPass::tile(const open_htj2k::subband_tile &t, uint16_t nc, bool ycc, b
   fp.flat_thr      = opt_.flat_threshold;
   fp.planar_energy = opt_.enc.planar_energy;
   fp.nl            = nl;
-  dev_.write_buffer(params_, 0, &fp, sizeof(fp));
-  const uint32_t gx = static_cast<uint32_t>((fp.U1 - fp.U0 + kRegion - 1) / kRegion);
-  const uint32_t gy = static_cast<uint32_t>((fp.V1 - fp.V0 + kRegion - 1) / kRegion);
+  const int32_t gx = (fp.U1 - fp.U0 + kRegion - 1) / kRegion;
+  const int32_t gy = (fp.V1 - fp.V0 + kRegion - 1) / kRegion;
+  gx_              = gx > 0 ? static_cast<uint32_t>(gx) : 0;
+  gy_count_        = gx > 0 && gy > 0 ? static_cast<uint32_t>(gy) : 0;
+}
+
+// Whether region row gy (rows [V0 + 32 gy, V0 + 32 gy + 32) of the finest resolution) can
+// run: the rows of the subbands its synthesis reads, halos included (9/7: 4 samples per
+// level, generously rounded), are final.
+bool FusedPass::region_ready(const open_htj2k::subband_tile &t, uint32_t gy) const {
+  const FusedParams &fp = *fp_;
+  const int64_t ry1     = std::min<int64_t>(int64_t{fp.V0} + int64_t{kRegion} * (gy + 1), fp.V1);
+  for (uint16_t c = 0; c < nc_; ++c) {
+    const bool luma_like = !ycc_ || c == 0;
+    for (const open_htj2k::subband_plane &p : t.components[c].planes) {
+      int64_t need;
+      if (p.resolution == nl_) {
+        need = ry1 / 2 + 6;
+      } else if (p.resolution + 1 == nl_ && luma_like) {
+        need = ry1 / 4 + 8;
+      } else {
+        need = INT64_MAX;  // read whole (synthesized from) - final already
+      }
+      if (int64_t{p.y_done} < std::min<int64_t>(need, p.y1)) return false;
+    }
+  }
+  return true;
+}
+
+size_t FusedPass::fused_slot() const {
+  const size_t a = dev_.uniform_alignment();
+  return (sizeof(FusedParams) + a - 1) / a * a;
+}
+
+void FusedPass::dispatch_regions(uint32_t gy0, uint32_t n) {
+  FusedParams fp    = *fp_;
+  fp.gy0            = gy0;
+  const size_t slot = fused_slot();
+  if (fslot_ >= kFusedSlots) {
+    // Out of parameter slots: let the work so far finish first.
+    tile_.submit();
+    fslot_ = 0;
+  }
+  const size_t at = slot * fslot_++;
+  dev_.write_buffer(params_, at, &fp, sizeof(fp));
   dev_.set_stage(GPU_STAGE_FUSED);
-  if (gx > 0 && gy > 0)
-    dev_.dispatch(fused_,
-                  {{0, params_, 0, sizeof(fp)},
-                   {1, tdata(0), 0, 0},
-                   {2, tdata(1), 0, 0},
-                   {3, tdata(2), 0, 0},
-                   {4, out_, 0, 0},
-                   {5, blocks_, 0, 0}},
-                  gx, gy, 1);
-  gather_coarse(nc, ycc);
-  // The tile's buffers are reused by the next tile.
-  const auto t_wait = Clock::now();
-  tile_.submit();
-  wait_ms_ += ms_since(t_wait);
-  if (ht_) ht_->check();
-  cslot_ = 0;
+  dev_.dispatch(fused_,
+                {{0, params_, at, sizeof(fp)},
+                 {1, tdata(0), 0, 0},
+                 {2, tdata(1), 0, 0},
+                 {3, tdata(2), 0, 0},
+                 {4, out_, 0, 0},
+                 {5, blocks_, 0, 0}},
+                gx_, n, 1);
 }
 
 // The buffer of component c of the tile, for the kernels' data0..2 bindings (WebGPU needs
@@ -407,18 +505,24 @@ TextureResult run_gpu_pipeline(const std::vector<uint8_t> &codestream, const Pip
     throw std::runtime_error("the pipeline needs at least 2 decomposition levels");
   const uint8_t nl = static_cast<uint8_t>(levels - opt.reduce);
   double sink_ms   = 0;
-  size_t accepted  = 0;  // code-blocks of the current tile the library is asked to decode
   open_htj2k::subband_options so;
   so.defer_ht           = opt.gpu_decode;
   so.skip_unused_planes = true;              // planes without CPU-decoded blocks are zeroed on the GPU
   so.int16_planes       = opt.int16_upload;  // expanded to floats on the GPU
+  // Strips: the planes the synthesis reads whole first (all but the luma-like finest two
+  // levels and the chroma finest level), then the rest top to bottom, so that the GPU
+  // works on the regions of one strip while the library decodes the next.
+  so.strip_rows  = opt.strip_rows;
+  so.strip_plane = [&](uint16_t c, uint8_t r) {
+    const bool luma_like = !ycc || c == 0;
+    return r + (luma_like ? 2u : 1u) > nl;
+  };
   dec.invoke_subbands(
       [&](const open_htj2k::subband_codeblock_info &i) {
         ++res.stats.cblk_total;
         res.stats.cblk_bytes_total += i.length;
         const bool d = plan_codeblock(opt, ycc, nl, i);
         if (d) {
-          ++accepted;
           ++res.stats.cblk_decoded;
           res.stats.cblk_bytes_decoded += i.length;
         }
@@ -427,8 +531,7 @@ TextureResult run_gpu_pipeline(const std::vector<uint8_t> &codestream, const Pip
       [&](const open_htj2k::subband_tile &t) {
         const auto t0 = Clock::now();
         // Every block to decode was deferred to the GPU: no plane holds CPU-decoded data.
-        pass.tile(t, nc, ycc, accepted == t.ht_blocks.size());
-        accepted = 0;
+        pass.tile(t, nc, ycc);
         sink_ms += ms_since(t0);
       },
       so);

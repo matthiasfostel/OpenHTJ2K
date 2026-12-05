@@ -106,8 +106,13 @@ class Device {
   // Records a dispatch of groups (x, y, z) into the current batch.
   virtual void dispatch(PipelineId p, const std::vector<Binding> &bindings, uint32_t gx, uint32_t gy,
                         uint32_t gz) = 0;
-  // Executes the batch and waits for it.
+  // Executes the batch and waits for it (and for every batch flush() started).
   virtual void submit() = 0;
+  // Starts the batch without waiting for it, so that the host can prepare the next one
+  // meanwhile.  Batches run in order, and writes after flush() (write_buffer and the
+  // like) do not reach the GPU before the batches already started are done with it.
+  // Buffers destroyed meanwhile stay alive until then.  Default: submit().
+  virtual void flush() { submit(); }
 
   virtual bool supports(BlockFormat f) const = 0;
   // A sampled 2-D texture with mips; regions are filled by copy_to_texture.

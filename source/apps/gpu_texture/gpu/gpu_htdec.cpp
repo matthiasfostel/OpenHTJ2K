@@ -48,6 +48,7 @@ GpuHtDecoder::GpuHtDecoder(Device &dev) : dev_(dev) {
 GpuHtDecoder::~GpuHtDecoder() {
   for (BufferId b : {params_, tables_, jobs_, bytes_buf_, status_, dummy_[0], dummy_[1], dummy_[2]})
     if (b != UINT32_MAX) dev_.destroy_buffer(b);
+  for (BufferId b : old_status_) dev_.destroy_buffer(b);
 }
 
 void GpuHtDecoder::reserve(BufferId &b, size_t &cap, size_t bytes) {
@@ -59,7 +60,6 @@ void GpuHtDecoder::reserve(BufferId &b, size_t &cap, size_t bytes) {
 }
 
 void GpuHtDecoder::decode(const open_htj2k::subband_tile &t, const GpuTile &tile, uint16_t nc) {
-  if (pending_ != 0) throw std::runtime_error("GpuHtDecoder::check() was not called");
   std::vector<Job> jobs;
   jobs.reserve(t.ht_blocks.size());
   // Groups g = 3 k + kind: the blocks of components 3 k .. 3 k + 2 (the kernel binds three
@@ -114,7 +114,25 @@ void GpuHtDecoder::decode(const open_htj2k::subband_tile &t, const GpuTile &tile
   const size_t nbytes = (t.ht_data.size() + 3) & ~size_t{3};
   reserve(jobs_, jobs_cap_, jobs.size() * sizeof(Job));
   reserve(bytes_buf_, bytes_cap_, nbytes);
-  reserve(status_, status_cap_, jobs.size() * 4);
+  // Each decode() keeps its status words until check(): calls since the last check()
+  // follow one another in the buffer (binding offsets: multiples of 256 bytes), and a full
+  // buffer is set aside for check() to read.
+  const size_t sbytes = (jobs.size() * 4 + 255) & ~size_t{255};
+  if (status_ == UINT32_MAX || status_used_ + sbytes > status_cap_) {
+    if (status_ != UINT32_MAX) {
+      if (status_used_ == 0) {
+        dev_.destroy_buffer(status_);
+      } else {
+        old_status_.push_back(status_);
+      }
+    }
+    status_cap_  = std::max<size_t>(std::max<size_t>(sbytes, 65536), status_cap_ * 2);
+    status_      = dev_.create_buffer(status_cap_, BufferKind::Storage);
+    status_used_ = 0;
+  }
+  const size_t sat = status_used_;
+  status_used_ += sbytes;
+  segments_.push_back({status_, sat, static_cast<uint32_t>(jobs.size())});
   dev_.write_buffer(jobs_, 0, jobs.data(), jobs.size() * sizeof(Job));
   std::vector<uint8_t> padded(t.ht_data);
   padded.resize(nbytes, 0);
@@ -152,21 +170,25 @@ void GpuHtDecoder::decode(const open_htj2k::subband_tile &t, const GpuTile &tile
                    {4, plane(g, 0), 0, 0},
                    {5, plane(g, 1), 0, 0},
                    {6, plane(g, 2), 0, 0},
-                   {7, status_, 0, 0}},
+                   {7, status_, sat, sbytes}},
                   std::min<uint32_t>(cn, 65535), (cn + 65534) / 65535, 1);  // a workgroup per block
   }
   dev_.set_overlap(false);
-  pending_ = n;
   blocks_ += n;
 }
 
 void GpuHtDecoder::check() {
-  if (pending_ == 0) return;
-  std::vector<uint32_t> st(pending_);
-  dev_.read_buffer(status_, 0, st.data(), st.size() * 4);
-  pending_     = 0;
+  if (segments_.empty()) return;
   uint32_t any = 0;
-  for (uint32_t s : st) any |= s;
+  for (const Segment &g : segments_) {
+    std::vector<uint32_t> st(g.n);
+    dev_.read_buffer(g.buf, g.offset, st.data(), st.size() * 4);
+    for (uint32_t v : st) any |= v;
+  }
+  segments_.clear();
+  for (BufferId b : old_status_) dev_.destroy_buffer(b);
+  old_status_.clear();
+  status_used_ = 0;
   if (any & 1u) throw std::runtime_error("a code-block's data is malformed.");
   if ((any & 2u) && !warned_) {
     std::fprintf(stderr,

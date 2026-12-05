@@ -45,6 +45,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 namespace open_htj2k {
@@ -82,6 +83,9 @@ struct subband_plane {
   // for bit.  Same layout and stride as data.
   const int16_t *idata;
   float iscale;
+  // Rows [y0, y_done) are final.  y_done == y1 except while a tile is handed over in
+  // strips (subband_options::strip_rows).
+  uint32_t y_done;
 };
 
 // The subbands of one tile-component.
@@ -147,6 +151,19 @@ struct subband_options {
   // decoded again, into floats.  Planes without a code-block to decode have neither
   // data nor idata, as with skip_unused_planes.
   bool int16_planes = false;
+  // Strips: with strip_rows > 0 the sink is called several times for each tile, with the
+  // same subband_tile, as its planes fill: first (step 0) with the planes strip_plane()
+  // leaves out complete, then once per strip of strip_rows rows of the finest resolution
+  // decoded, top to bottom, until every plane is complete (subband_tile::last).  A
+  // caller can start on the part of the tile that is final (subband_plane::y_done) while
+  // the library decodes the rest.  The planes and their pointers do not move between the
+  // calls, except that a 16-bit plane can turn into a float one (idata == nullptr, data
+  // set): the rows handed over before hold the same values.  ht_blocks and ht_data hold
+  // the deferred blocks of the current step only.  strip_plane(component, resolution):
+  // whether that resolution's planes go in strips (null: all of them).  Steps with
+  // nothing to decode are left out.
+  uint32_t strip_rows = 0;
+  std::function<bool(uint16_t, uint8_t)> strip_plane;
 };
 
 // The tables of the HT cleanup pass decoder: the CxtVLC tables of the initial and the
@@ -168,6 +185,10 @@ struct subband_tile {
   // block's Lcup + Lref bytes; 8 zero bytes follow the last block).
   std::vector<subband_ht_block> ht_blocks;
   std::vector<uint8_t> ht_data;
+  // subband_options::strip_rows: the step of this call (0 = the planes outside the
+  // strips, k = strip k - 1), and whether it is the tile's last.  Otherwise 0 and true.
+  uint32_t step = 0;
+  bool last     = true;
 };
 
 }  // namespace open_htj2k

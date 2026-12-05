@@ -268,7 +268,7 @@ class WebGpuDevice final : public Device {
     Buf &b = bufs_.at(id);
     if (b.buf == nullptr) return;
     // A buffer that recorded work uses stays alive until that work is submitted.
-    if (encoder_ != nullptr) {
+    if (encoder_ != nullptr || inflight_) {
       retired_.push_back(b.buf);
     } else {
       p_.BufferDestroy(b.buf);
@@ -412,7 +412,8 @@ class WebGpuDevice final : public Device {
     p_.BindGroupRelease(bg);
   }
 
-  void submit() override {
+  // queue.writeBuffer and submits are ordered on the queue: a flush needs no more.
+  void flush() override {
     if (encoder_ == nullptr) return;
     end_pass();
     WGPUCommandBuffer cb = p_.CommandEncoderFinish(encoder_, nullptr);
@@ -420,10 +421,16 @@ class WebGpuDevice final : public Device {
     encoder_ = nullptr;
     p_.QueueSubmit(queue_, 1, &cb);
     p_.CommandBufferRelease(cb);
+    inflight_ = true;
+  }
+  void submit() override {
+    flush();
+    if (!inflight_) return;
     WGPUQueueWorkDoneCallbackInfo wcb = WGPU_QUEUE_WORK_DONE_CALLBACK_INFO_INIT;
     wcb.mode                          = WGPUCallbackMode_WaitAnyOnly;
     wcb.callback                      = [](WGPUQueueWorkDoneStatus, void *, void *) {};
     wait(p_.QueueOnSubmittedWorkDone(queue_, wcb), "onSubmittedWorkDone");
+    inflight_ = false;
     for (WGPUBuffer b : retired_) {
       p_.BufferDestroy(b);
       p_.BufferRelease(b);
@@ -583,6 +590,7 @@ class WebGpuDevice final : public Device {
   std::vector<Pipe> pipes_;
   std::vector<Tex> texs_;
   std::vector<WGPUBuffer> retired_;
+  bool inflight_ = false;  // flush() started work not waited for yet
 };
 
 }  // namespace

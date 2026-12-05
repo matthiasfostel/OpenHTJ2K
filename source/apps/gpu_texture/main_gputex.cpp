@@ -72,7 +72,9 @@ void usage(const char *prog) {
       "  -bench N                time N runs after a warm-up (with -gpu: GPU time by stage), and\n"
       "                          the library's decode to RGB as the baseline; no output files\n"
       "  -cpu_decode             with -gpu: decode the code-blocks on the CPU (stage 2 stays on the CPU)\n"
-      "  -float_upload           with -gpu: upload CPU-decoded subbands as floats, not 16-bit integers\n",
+      "  -float_upload           with -gpu: upload CPU-decoded subbands as floats, not 16-bit integers\n"
+      "  -strip_rows N           with -gpu: hand the finest levels to the GPU in strips of N rows while\n"
+      "                          the rest decodes (default 128; 0: the whole tile at once)\n",
       prog, prog);
 }
 
@@ -272,8 +274,8 @@ int bench(const std::vector<uint8_t> &cs, const PipelineOptions &opt, bool use_g
     std::printf("  host side (wall clock):\n");
     std::printf("    packing planes for upload     %9.2f (%.2f)\n", pack.median(), pack.min());
     std::printf("    writing them to the device    %9.2f (%.2f)   %.1f MB as 16-bit, %.1f MB as floats\n",
-                write.median(), write.min(), last.stats.upload_int16_bytes / 1048576.0,
-                last.stats.upload_float_bytes / 1048576.0);
+                write.median(), write.min(), static_cast<double>(last.stats.upload_int16_bytes) / 1048576.0,
+                static_cast<double>(last.stats.upload_float_bytes) / 1048576.0);
     std::printf("    waiting for submitted work    %9.2f (%.2f)\n", wait.median(), wait.min());
     std::printf("    reading the blocks back       %9.2f (%.2f)\n", readback.median(), readback.min());
     if (timed) {
@@ -716,6 +718,8 @@ int main(int argc, char *argv[]) {
       do_gpu_decode = true;
     else if (a == "-bench")
       bench_runs = std::max(1, std::stoi(next()));
+    else if (a == "-strip_rows")
+      opt.strip_rows = static_cast<uint32_t>(std::stoul(next()));
     else if (a == "-float_upload")
       opt.int16_upload = false;
     else if (a == "-cpu_decode")

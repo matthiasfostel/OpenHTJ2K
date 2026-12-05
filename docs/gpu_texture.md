@@ -63,6 +63,10 @@ before encoding. Mip 0 and mip 1 exist only per region.
   blocks are decoded to indices (`j2k_decode_indices`, `htj2k_decode_indices`) and
   converted with a per-sample check; a plane with a sample that does not fit is decoded
   again into floats.
+- `strip_rows` hands a tile over in steps: first the planes `strip_plane(component,
+  resolution)` leaves out, complete, then the others in strips of that many rows of the
+  finest resolution, top to bottom. Every call carries the same planes; `y_done` says how
+  many rows of each are final, and `ht_blocks` holds the step's deferred blocks.
 
 ## Usage
 
@@ -192,6 +196,21 @@ time of each stage, measured with Vulkan timestamp queries. Kernel compilation i
 apart. As the baseline, it times the library's own decode to RGB. On a discrete GPU, the
 Vulkan backend keeps storage buffers in video memory and writes and reads them through
 staging buffers; `GPUTEX_VK_STAGING=1` forces that path on any device (for testing).
+
+**Strips: the GPU works while the CPU decodes.** Single-tile images are the common case,
+and there the CPU decoding all code-blocks and the GPU work ran one after the other. With
+`-gpu`, the library now hands the tile over in strips (`-strip_rows N`, default 128; 0
+turns it off). First come every plane the synthesis reads whole: all but the two finest
+levels of a luma-like component, and all but the finest of chroma. Then the finest levels
+come in strips, top to bottom. After each step the pipeline uploads the rows that became
+final, decodes that step's HT blocks, synthesizes the coarse LL planes once they are
+complete, and runs the rows of fused regions whose subband rows, with the 9/7 filter's
+halo, are final. `Device::flush()` starts that work without waiting, so the CPU decodes
+the next strip meanwhile; only the last step waits. On Vulkan, batches in flight each have
+their own command buffers and fence, later batches start with a barrier, and host writes
+to mapped buffers go through staging copies while work is in flight. Textures are
+byte-identical with and without strips (strips of 4 to 128 rows, both backends, with
+forced staging, Part 1 and HT streams, tiled and odd-sized).
 
 **Uploading the CPU-decoded subbands.** Part 1 code-blocks (and every block with
 `-cpu_decode`) are decoded on the CPU. The pipeline asks the library for 16-bit planes

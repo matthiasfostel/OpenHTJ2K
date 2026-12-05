@@ -79,6 +79,14 @@ foreach(_bp IN LISTS _GT_BACKENDS)
                COMMAND open_htj2k_gputex -backend ${_be} -i ${_s} -gpu_verify_decode -threads 4)
       set_tests_properties(gputex_${_pfx}_decode_${_n} PROPERTIES SKIP_RETURN_CODE 77)
     endforeach()
+    # Strips (subband_options::strip_rows, Device::flush): tiny strips, so that every
+    # region row waits for the rows its halo needs; Part 1 and HT, colour and grey.
+    foreach(_s hifi_p1_02.j2k kodim23_mono.j2c ds0_ht_01_b11.j2k)
+      string(REGEX REPLACE "\\.[a-z0-9]+$" "" _n "${_s}")
+      add_test(NAME gputex_${_pfx}_strips_${_n}
+               COMMAND open_htj2k_gputex -backend ${_be} -i ${_GT_DIR}/${_s} -gpu_verify_fused -strip_rows 4)
+      set_tests_properties(gputex_${_pfx}_strips_${_n} PROPERTIES SKIP_RETURN_CODE 77)
+    endforeach()
     # The 16-bit subband upload (shaders/expand.slang) against the library's float planes,
     # bit for bit: Part 1 and HT, 9/7 and 5/3, planes that stay floats beside them.
     foreach(_s ${_GT_DIR}/p0_04.j2k ${_GT_DIR}/ds0_hm_06_b11.j2k ${_GT_DIR}/ds0_ht_05_b11.j2k

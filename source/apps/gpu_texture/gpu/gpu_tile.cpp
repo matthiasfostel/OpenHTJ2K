@@ -50,42 +50,46 @@ GpuTile::~GpuTile() {
 }
 
 void GpuTile::upload(const open_htj2k::subband_tile &t, uint16_t nc, bool zero) {
-  using Clock = std::chrono::steady_clock;
-  auto ms     = [](Clock::time_point a, Clock::time_point b) {
-    return std::chrono::duration<double, std::milli>(b - a).count();
-  };
+  layout(t, nc, zero);
+  upload_rows(t);
+}
+
+void GpuTile::layout(const open_htj2k::subband_tile &t, uint16_t nc, bool zero) {
+  using Clock   = std::chrono::steady_clock;
+  const auto t0 = Clock::now();
   if (comps_.size() < nc) comps_.resize(nc);
-  struct Expand {
-    uint16_t c;
-    size_t at, size;
-    uint32_t groups;
-  };
-  std::vector<Expand> expands;
-  std::vector<uint32_t> xlist;  // the plane lists of every component
   for (uint16_t c = 0; c < nc; ++c) {
-    Comp &cp          = comps_[c];
-    const auto t_pack = Clock::now();
-    // The layout: the LL band, the detail bands level by level, then room for the LL
-    // planes the synthesis writes (never uploaded: the kernel writes every sample).
-    size_t floats = 0;
-    std::vector<const open_htj2k::subband_plane *> src;
-    std::vector<PlaneDesc> dst;
-    auto place = [&](const open_htj2k::subband_plane &p) -> PlaneDesc {
-      const PlaneDesc d = desc(c, floats, static_cast<int32_t>(p.x0), static_cast<int32_t>(p.y0),
-                               static_cast<int32_t>(p.x1), static_cast<int32_t>(p.y1));
-      floats += size_t{p.x1 - p.x0} * size_t{p.y1 - p.y0};
-      src.push_back(&p);
-      dst.push_back(d);
-      return d;
-    };
+    Comp &cp                                      = comps_[c];
+    const open_htj2k::subband_tile_component &stc = t.components[c];
+    // The layout: the LL band, the detail bands level by level (the order of
+    // stc.planes), then room for the LL planes the synthesis writes (never uploaded: the
+    // kernel writes every sample).
+    size_t floats = 0, isamples = 0;
     cp.tc            = TileComp{};
-    cp.tc.tc         = &t.components[c];
+    cp.tc.tc         = &stc;
     const uint8_t nl = cp.tc.nl();
+    if (stc.planes.size() != 1u + 3u * nl) throw std::runtime_error("unexpected subband planes");
+    cp.planes.assign(stc.planes.size(), PlaneDesc{});
+    cp.ioff.assign(stc.planes.size(), SIZE_MAX);
+    cp.done.assign(stc.planes.size(), 0);
+    for (size_t i = 0; i < stc.planes.size(); ++i) {
+      const open_htj2k::subband_plane &p = stc.planes[i];
+      cp.planes[i]   = desc(c, floats, static_cast<int32_t>(p.x0), static_cast<int32_t>(p.y0),
+                            static_cast<int32_t>(p.x1), static_cast<int32_t>(p.y1));
+      const size_t n = size_t{p.x1 - p.x0} * size_t{p.y1 - p.y0};
+      floats += n;
+      cp.done[i] = p.y0;
+      // A 16-bit plane goes up as such (shaders/expand.slang).
+      if (p.idata != nullptr && n != 0) {
+        cp.ioff[i] = isamples;
+        isamples += (n + 1) & ~size_t{1};
+      }
+    }
     cp.ll.assign(nl + 1u, PlaneDesc{});
     cp.bands.assign(3u * (nl + 1u), PlaneDesc{});
-    cp.ll[0] = place(t.components[c].planes[0]);
+    cp.ll[0] = cp.planes[0];
     for (uint8_t r = 1; r <= nl; ++r)
-      for (uint8_t o = 1; o <= 3; ++o) cp.bands[3u * r + o - 1] = place(t.components[c].band(r, o));
+      for (uint8_t o = 1; o <= 3; ++o) cp.bands[3u * r + o - 1] = cp.planes[1u + 3u * (r - 1u) + (o - 1u)];
     const size_t subband_floats = floats;
     for (uint8_t r = 1; r <= nl; ++r) {
       cp.ll[r] = desc(c, floats, cp.tc.u0(r), cp.tc.v0(r), cp.tc.u1(r), cp.tc.v1(r));
@@ -93,37 +97,82 @@ void GpuTile::upload(const open_htj2k::subband_tile &t, uint16_t nc, bool zero) 
           static_cast<size_t>(cp.tc.u1(r) - cp.tc.u0(r)) * static_cast<size_t>(cp.tc.v1(r) - cp.tc.v0(r));
     }
     const size_t bytes = floats * sizeof(float);
-    const auto t_write = Clock::now();
-    pack_ms += ms(t_pack, t_write);
     if (bytes > dev_.max_storage_binding()) {
       throw std::runtime_error("a tile-component needs " + std::to_string(bytes >> 20)
                                + " MB on the GPU, more than one binding may hold on this device ("
                                + std::to_string(dev_.max_storage_binding() >> 20)
                                + " MB): use smaller tiles or -reduce");
     }
+    if (isamples > UINT32_MAX) throw std::runtime_error("tile too large for 32-bit offsets");
     if (bytes > cp.cap) {
       if (cp.buf != UINT32_MAX) dev_.destroy_buffer(cp.buf);
       cp.buf = dev_.create_buffer(bytes, BufferKind::Storage);
       cp.cap = bytes;
     }
+    const size_t ibytes = isamples * sizeof(int16_t) + 4;
+    if (isamples != 0 && ibytes > cp.icap) {
+      if (cp.ibuf != UINT32_MAX) dev_.destroy_buffer(cp.ibuf);
+      cp.ibuf = dev_.create_buffer(ibytes, BufferKind::Storage);
+      cp.icap = ibytes;
+    }
     if (zero) {
       // Every coded block of the tile is decoded on the GPU: the subbands start as zeros.
       dev_.zero_buffer(cp.buf, 0, subband_floats * sizeof(float));
-    } else {
-      // The 16-bit planes: packed in cp.ibuf, each from an even sample (a word boundary),
-      // with a list for the expand kernel (see shaders/expand.slang).
-      std::vector<uint32_t> list(4, 0);
-      size_t isamples = 0;
-      uint32_t groups = 0;
-      for (size_t i = 0; i < src.size(); ++i) {
-        const open_htj2k::subband_plane &p = *src[i];
-        const size_t n                     = size_t{p.x1 - p.x0} * size_t{p.y1 - p.y0};
-        if (n == 0 || p.idata == nullptr) continue;
-        if (isamples + n > UINT32_MAX) throw std::runtime_error("tile too large for 32-bit offsets");
+      for (size_t i = 0; i < stc.planes.size(); ++i) cp.done[i] = stc.planes[i].y1;
+    }
+  }
+  nc_          = nc;
+  params_used_ = 0;
+  xused_       = 0;
+  pack_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+}
+
+void GpuTile::upload_rows(const open_htj2k::subband_tile &t) {
+  using Clock   = std::chrono::steady_clock;
+  const auto t0 = Clock::now();
+  struct Expand {
+    uint16_t c;
+    size_t at, size;
+    uint32_t groups;
+  };
+  std::vector<Expand> expands;
+  std::vector<uint32_t> xlist;  // the plane lists of every component
+  for (uint16_t c = 0; c < nc_; ++c) {
+    Comp &cp                                      = comps_[c];
+    const open_htj2k::subband_tile_component &stc = t.components[c];
+    std::vector<uint32_t> list(4, 0);
+    uint32_t groups = 0;
+    for (size_t i = 0; i < stc.planes.size(); ++i) {
+      const open_htj2k::subband_plane &p = stc.planes[i];
+      // The rows that became final since the last call.
+      const uint32_t a = cp.done[i], b = std::min(p.y_done, p.y1);
+      if (b <= a) continue;
+      cp.done[i]        = b;
+      const size_t w    = p.x1 - p.x0;
+      const size_t rows = b - a, skip = a - p.y0;
+      if (w == 0) continue;
+      const PlaneDesc &d = cp.planes[i];
+      if (p.idata != nullptr && cp.ioff[i] != SIZE_MAX) {
+        const size_t first = cp.ioff[i] + skip * w;  // in int16 samples
+        const int16_t *src = p.idata + skip * p.stride;
+        if (first % 2 == 0) {
+          dev_.write_rows(cp.ibuf, first * sizeof(int16_t), src, w * sizeof(int16_t),
+                          size_t{p.stride} * sizeof(int16_t), rows);
+        } else {
+          // Writes start on a word: begin with the sample before (the row above's last,
+          // uploaded already, the same value).
+          std::vector<int16_t> tmp(1 + rows * w);
+          tmp[0] = src[-static_cast<ptrdiff_t>(p.stride) + static_cast<ptrdiff_t>(w) - 1];
+          for (size_t y = 0; y < rows; ++y)
+            std::memcpy(&tmp[1 + y * w], src + y * p.stride, w * sizeof(int16_t));
+          dev_.write_buffer(cp.ibuf, (first - 1) * sizeof(int16_t), tmp.data(),
+                            tmp.size() * sizeof(int16_t));
+        }
         uint32_t scale;
         std::memcpy(&scale, &p.iscale, sizeof(scale));
-        const uint32_t e[8] = {static_cast<uint32_t>(isamples),
-                               dst[i].offset,
+        const size_t n      = rows * w;
+        const uint32_t e[8] = {static_cast<uint32_t>(first),
+                               static_cast<uint32_t>(d.offset + skip * w),
                                static_cast<uint32_t>(n),
                                groups,
                                scale,
@@ -133,63 +182,47 @@ void GpuTile::upload(const open_htj2k::subband_tile &t, uint16_t nc, bool zero) 
         list.insert(list.end(), e, e + 8);
         ++list[0];
         groups += static_cast<uint32_t>((n + 511) / 512);
-        isamples += (n + 1) & ~size_t{1};
-      }
-      list[1] = groups;
-      if (groups != 0) {
-        const size_t ibytes = isamples * sizeof(int16_t) + 4;
-        if (ibytes > cp.icap) {
-          if (cp.ibuf != UINT32_MAX) dev_.destroy_buffer(cp.ibuf);
-          cp.ibuf = dev_.create_buffer(ibytes, BufferKind::Storage);
-          cp.icap = ibytes;
-        }
-        const size_t at = xlist.size() * sizeof(uint32_t);
-        xlist.insert(xlist.end(), list.begin(), list.end());
-        xlist.resize((xlist.size() + 63) & ~size_t{63}, 0);  // 256-byte binding offsets
-        expands.push_back(Expand{c, at, list.size() * sizeof(uint32_t), groups});
-      }
-      size_t ioff = 0;
-      for (size_t i = 0; i < src.size(); ++i) {
-        const open_htj2k::subband_plane &p = *src[i];
-        const size_t w = p.x1 - p.x0, h = p.y1 - p.y0;
-        if (w == 0 || h == 0) continue;
-        if (p.idata != nullptr) {
-          dev_.write_rows(cp.ibuf, ioff * sizeof(int16_t), p.idata, w * sizeof(int16_t),
-                          size_t{p.stride} * sizeof(int16_t), h);
-          ioff += (w * h + 1) & ~size_t{1};
-          int16_bytes += w * h * sizeof(int16_t);
-        } else if (p.data == nullptr) {
-          // A plane the library did not make (subband_options::skip_unused_planes): zeros.
-          dev_.zero_buffer(cp.buf, size_t{dst[i].offset} * sizeof(float), w * h * sizeof(float));
-        } else {
-          dev_.write_rows(cp.buf, size_t{dst[i].offset} * sizeof(float), p.data, w * sizeof(float),
-                          size_t{p.stride} * sizeof(float), h);
-          float_bytes += w * h * sizeof(float);
-        }
+        int16_bytes += n * sizeof(int16_t);
+      } else if (p.data != nullptr) {
+        dev_.write_rows(cp.buf, (size_t{d.offset} + skip * w) * sizeof(float), p.data + skip * p.stride,
+                        w * sizeof(float), size_t{p.stride} * sizeof(float), rows);
+        float_bytes += rows * w * sizeof(float);
+      } else {
+        // A plane the library did not make (subband_options::skip_unused_planes): zeros.
+        dev_.zero_buffer(cp.buf, (size_t{d.offset} + skip * w) * sizeof(float), rows * w * sizeof(float));
       }
     }
-    write_ms += ms(t_write, Clock::now());
+    list[1] = groups;
+    if (groups != 0) {
+      const size_t at = xlist.size() * sizeof(uint32_t);
+      xlist.insert(xlist.end(), list.begin(), list.end());
+      xlist.resize((xlist.size() + 63) & ~size_t{63}, 0);  // 256-byte binding offsets
+      expands.push_back(Expand{c, at, list.size() * sizeof(uint32_t), groups});
+    }
   }
   if (!expands.empty()) {
+    // The lists of every call of a tile go one after another: work in flight may still
+    // read the ones before (Device::flush).
     const size_t bytes = xlist.size() * sizeof(uint32_t);
-    if (bytes > xplanes_cap_) {
+    if (xplanes_ == UINT32_MAX || xused_ + bytes > xplanes_cap_) {
       if (xplanes_ != UINT32_MAX) dev_.destroy_buffer(xplanes_);
-      xplanes_cap_ = std::max<size_t>(bytes, 4096);
+      xplanes_cap_ = std::max<size_t>(std::max<size_t>(bytes, 65536), xplanes_cap_ * 2);
       xplanes_     = dev_.create_buffer(xplanes_cap_, BufferKind::Storage);
+      xused_       = 0;
     }
-    dev_.write_buffer(xplanes_, 0, xlist.data(), bytes);
+    dev_.write_buffer(xplanes_, xused_, xlist.data(), bytes);
     // The components' buffers are distinct: their expansions may run side by side.
     dev_.set_stage(GPU_STAGE_EXPAND);
     dev_.set_overlap(true);
     for (const Expand &e : expands) {
       const Comp &cp = comps_[e.c];
-      dev_.dispatch(expand_, {{0, xplanes_, e.at, e.size}, {1, cp.ibuf, 0, 0}, {2, cp.buf, 0, 0}},
+      dev_.dispatch(expand_, {{0, xplanes_, xused_ + e.at, e.size}, {1, cp.ibuf, 0, 0}, {2, cp.buf, 0, 0}},
                     std::min<uint32_t>(e.groups, 65535u), (e.groups + 65534u) / 65535u, 1);
     }
     dev_.set_overlap(false);
+    xused_ += bytes;
   }
-  nc_          = nc;
-  params_used_ = 0;
+  write_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
 }
 
 void GpuTile::synthesize(uint16_t c, uint8_t top) {

@@ -28,6 +28,7 @@
 
 #include "subband_extract.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstring>
@@ -326,7 +327,34 @@ void decode_tile_subbands(j2k_tile &tile, j2k_main_header &hdr, uint16_t tile_id
     const size_t n = static_cast<size_t>(pl.stride) * (round_up(pl.y1 - pl.y0, 8U) + 8U) + 64U;
     return static_cast<float *>(alloc_zeros(n * sizeof(float)));
   };
-  std::vector<block_job> jobs;
+  // Every plane of the tile, numbered across the components (the 16-bit fallbacks and
+  // the strips keep per-plane state).
+  struct plane_ref {
+    uint16_t c;
+    uint32_t pi;
+    bool use16;
+    bool strip;
+  };
+  std::vector<plane_ref> prefs;
+  // The code-blocks to decode and the HT blocks to hand over, each with its step: 0 for
+  // the planes outside the strips, 1 + its strip otherwise (see subband_options).
+  struct step_job {
+    block_job job;
+    uint8_t ROIshift;
+    uint32_t gplane;
+    uint32_t step;
+    uint32_t y0;
+  };
+  struct step_defer {
+    subband_ht_block hb;
+    const uint8_t *src;
+    uint32_t gplane;
+    uint32_t step;
+  };
+  std::vector<step_job> jobs;
+  std::vector<step_defer> defers;
+  const bool strips  = options.strip_rows > 0;
+  uint32_t num_steps = 1;
 
   for (uint16_t c = 0; c < NC; ++c) {
     j2k_tile_component *tc = tile.get_tile_component(c);
@@ -367,6 +395,10 @@ void decode_tile_subbands(j2k_tile &tile, j2k_main_header &hdr, uint16_t tile_id
       if (r > 0 && (res->transform_direction != DWT_BIDIR || res->num_bands != 3)) {
         open_htj2k::detail::fail("subband access supports the standard (bidirectional) DWT only (no DFS).");
       }
+      // A subband row of resolution r spans 2^(nl - r + 1) rows of resolution nl (the LL
+      // band of resolution 0: 2^nl).
+      const uint32_t row_shift = static_cast<uint32_t>(nl - r) + (r > 0 ? 1U : 0U);
+      const bool strip_res     = strips && (!options.strip_plane || options.strip_plane(c, r));
       for (uint8_t b = 0; b < res->num_bands; ++b) {
         j2k_subband *sb = res->access_subband(b);
         subband_plane pl{};
@@ -377,6 +409,7 @@ void decode_tile_subbands(j2k_tile &tile, j2k_main_header &hdr, uint16_t tile_id
         pl.x1          = sb->get_pos1().x;
         pl.y1          = sb->get_pos1().y;
         pl.stride      = sb->stride;
+        pl.y_done      = pl.y1;
         // 16-bit planes: see decode_int16.
         const bool use16 = options.int16_planes && ROIshift == 0
                            && (stc.transformation == 1 ? sb->M_b <= 15 : sb->M_b <= 14);
@@ -386,8 +419,11 @@ void decode_tile_subbands(j2k_tile &tile, j2k_main_header &hdr, uint16_t tile_id
         // is made when the first code-block to decode into it turns up.
         if (!options.skip_unused_planes && !use16) data = float_plane(pl);
         const size_t plane_index = stc.planes.size();
+        const auto gplane        = static_cast<uint32_t>(prefs.size());
         pl.data                  = data;
         stc.planes.push_back(pl);
+        prefs.push_back({c, static_cast<uint32_t>(plane_index), use16, strip_res});
+
         // Code-blocks of this subband, in every precinct.
         const uint32_t np = res->npw * res->nph;
         for (uint32_t p = 0; p < np; ++p) {
@@ -416,24 +452,23 @@ void decode_tile_subbands(j2k_tile &tile, j2k_main_header &hdr, uint16_t tile_id
               open_htj2k::detail::fail("code-block stride %u differs from its subband plane's %u",
                                        block->band_stride, pl.stride);
             }
-            const size_t off = static_cast<size_t>(block->get_pos0().y - pl.y0) * pl.stride
-                               + (block->get_pos0().x - pl.x0);
+            const uint32_t by0 = block->get_pos0().y;
+            const size_t off = static_cast<size_t>(by0 - pl.y0) * pl.stride + (block->get_pos0().x - pl.x0);
+            uint32_t step    = 0;
+            if (strip_res) {
+              const uint64_t row = static_cast<uint64_t>(by0 - pl.y0) << row_shift;
+              step               = 1 + static_cast<uint32_t>(row / options.strip_rows);
+              num_steps          = std::max(num_steps, step + 1);
+            }
             if (options.defer_ht && ROIshift == 0 && (block->Cmodes & HT)) {
               subband_ht_block hb{};
               if (ht_defer_setup(block, hb)) {
-                hb.component    = c;
-                hb.resolution   = r;
-                hb.orientation  = sb->orientation;
-                hb.x0           = block->get_pos0().x;
-                hb.y0           = block->get_pos0().y;
-                const size_t at = out.ht_data.size();
-                if (at + hb.Lcup + hb.Lref > UINT32_MAX) {
-                  open_htj2k::detail::fail("deferred HT code-block data exceeds 4 GiB in one tile.");
-                }
-                hb.offset          = static_cast<uint32_t>(at);
-                const uint8_t *src = block->get_compressed_data();
-                out.ht_data.insert(out.ht_data.end(), src, src + hb.Lcup + hb.Lref);
-                out.ht_blocks.push_back(hb);
+                hb.component   = c;
+                hb.resolution  = r;
+                hb.orientation = sb->orientation;
+                hb.x0          = block->get_pos0().x;
+                hb.y0          = by0;
+                defers.push_back({hb, block->get_compressed_data(), gplane, step});
                 if (!options.also_decode) continue;
               }
             }
@@ -453,37 +488,113 @@ void decode_tile_subbands(j2k_tile &tile, j2k_main_header &hdr, uint16_t tile_id
                   spl.iscale = std::ldexp(fscale, 30 - sb->M_b);
                 }
               }
-              jobs.push_back({block, nullptr, idata + off, off, static_cast<uint32_t>(plane_index)});
+              jobs.push_back({{block, nullptr, idata + off, off, static_cast<uint32_t>(plane_index)},
+                              ROIshift,
+                              gplane,
+                              step,
+                              by0});
               continue;
             }
             if (data == nullptr) {
               data     = float_plane(pl);
               spl.data = data;
             }
-            jobs.push_back({block, data + off, nullptr, off, static_cast<uint32_t>(plane_index)});
+            jobs.push_back({{block, data + off, nullptr, off, static_cast<uint32_t>(plane_index)},
+                            ROIshift,
+                            gplane,
+                            step,
+                            by0});
           }
         }
       }
     }
-    std::unique_ptr<std::atomic<bool>[]> bad(new std::atomic<bool>[stc.planes.size()]);
-    for (size_t i = 0; i < stc.planes.size(); ++i) bad[i].store(false);
-    decode_jobs(jobs, ROIshift, bad.get());
-    // A 16-bit plane with a sample that does not fit: its blocks again, into floats.
-    std::vector<block_job> redo;
-    for (size_t i = 0; i < stc.planes.size(); ++i) {
-      if (!bad[i].load()) continue;
-      subband_plane &spl = stc.planes[i];
-      float *data        = float_plane(spl);
-      spl.data           = data;
-      spl.idata          = nullptr;
-      for (const block_job &j : jobs)
-        if (j.plane == i) redo.push_back({j.block, data + j.off, nullptr, j.off, j.plane});
-    }
-    decode_jobs(redo, ROIshift, bad.get());
-    jobs.clear();
   }
-  if (!out.ht_blocks.empty()) out.ht_data.resize(out.ht_data.size() + 8, 0);
-  sink(out);
+
+  // The first row of every plane that a later step still writes: rows_from[step][gplane].
+  const size_t NP = prefs.size();
+  std::vector<uint32_t> first_row(num_steps * NP, UINT32_MAX);
+  for (const step_job &j : jobs) {
+    uint32_t &v = first_row[j.step * NP + j.gplane];
+    v           = std::min(v, j.y0);
+  }
+  for (const step_defer &d : defers) {
+    uint32_t &v = first_row[d.step * NP + d.gplane];
+    v           = std::min(v, d.hb.y0);
+  }
+  std::unique_ptr<std::atomic<bool>[]> bad(new std::atomic<bool>[NP]);
+  for (size_t i = 0; i < NP; ++i) bad[i].store(false);
+  std::vector<uint8_t> was_bad(NP, 0);
+
+  std::vector<block_job> todo;
+  for (uint32_t s = 0; s < num_steps; ++s) {
+    const bool last = s + 1 == num_steps;
+    // Decode the step's blocks, plane by plane in the order of the components (the
+    // ROI shift belongs to the component).
+    bool any = false;
+    for (uint16_t c = 0; c < NC; ++c) {
+      todo.clear();
+      uint8_t roi = 0;
+      for (const step_job &j : jobs)
+        if (j.step == s && prefs[j.gplane].c == c) {
+          todo.push_back(j.job);
+          roi = j.ROIshift;
+        }
+      if (todo.empty()) continue;
+      any = true;
+      // decode_jobs flags planes by their index within the component.
+      std::atomic<bool> *cbad = bad.get();
+      size_t base             = 0;
+      while (prefs[base].c != c) ++base;
+      decode_jobs(todo, roi, cbad + base);
+      // A 16-bit plane with a sample that does not fit: every block decoded into it so
+      // far, again, into floats (the rows handed over already hold the same values).
+      todo.clear();
+      for (size_t i = base; i < NP && prefs[i].c == c; ++i) {
+        if (!bad[i].load() || was_bad[i]) continue;
+        was_bad[i]         = 1;
+        subband_plane &spl = out.components[c].planes[prefs[i].pi];
+        float *data        = float_plane(spl);
+        spl.data           = data;
+        spl.idata          = nullptr;
+        for (step_job &j : jobs) {
+          if (j.gplane != i) continue;
+          j.job.dst  = data + j.job.off;
+          j.job.idst = nullptr;
+          if (j.step <= s) todo.push_back(j.job);
+        }
+      }
+      decode_jobs(todo, roi, cbad + base);
+    }
+    // The step's HT blocks.
+    out.ht_blocks.clear();
+    out.ht_data.clear();
+    for (const step_defer &d : defers) {
+      if (d.step != s) continue;
+      subband_ht_block hb = d.hb;
+      const size_t at     = out.ht_data.size();
+      if (at + hb.Lcup + hb.Lref > UINT32_MAX) {
+        open_htj2k::detail::fail("deferred HT code-block data exceeds 4 GiB in one tile.");
+      }
+      hb.offset = static_cast<uint32_t>(at);
+      out.ht_data.insert(out.ht_data.end(), d.src, d.src + hb.Lcup + hb.Lref);
+      out.ht_blocks.push_back(hb);
+    }
+    if (!out.ht_blocks.empty()) {
+      out.ht_data.resize(out.ht_data.size() + 8, 0);
+      any = true;
+    }
+    if (!any && !last) continue;
+    // Rows final after this step: up to the first row a later step writes.
+    for (size_t i = 0; i < NP; ++i) {
+      subband_plane &spl = out.components[prefs[i].c].planes[prefs[i].pi];
+      uint32_t y         = spl.y1;
+      for (uint32_t t = s + 1; t < num_steps; ++t) y = std::min(y, first_row[t * NP + i]);
+      spl.y_done = std::max(spl.y0, std::min(y, spl.y1));
+    }
+    out.step = s;
+    out.last = last;
+    sink(out);
+  }
 }
 
 }  // namespace open_htj2k

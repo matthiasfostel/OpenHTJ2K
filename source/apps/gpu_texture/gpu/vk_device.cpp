@@ -205,9 +205,6 @@ class VulkanDevice final : public Device {
     check(vkAllocateCommandBuffers(device_, &cai, &ucmd_), "vkAllocateCommandBuffers");
     const char *force = std::getenv("GPUTEX_VK_STAGING");
     force_staging_    = force != nullptr && *force != 0 && *force != '0';
-    VkFenceCreateInfo fci{};
-    fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-    check(vkCreateFence(device_, &fci, nullptr, &fence_), "vkCreateFence");
 
     const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4096},
                                           {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 16384}};
@@ -266,8 +263,12 @@ class VulkanDevice final : public Device {
   void destroy_buffer(BufferId id) override {
     Buf &b = bufs_.at(id);
     if (b.buf != VK_NULL_HANDLE) {
-      vkDestroyBuffer(device_, b.buf, nullptr);
-      vkFreeMemory(device_, b.mem, nullptr);
+      if (!inflight_.empty()) {
+        dead_.push_back({b.buf, b.mem});  // work in flight may use it: after the wait
+      } else {
+        vkDestroyBuffer(device_, b.buf, nullptr);
+        vkFreeMemory(device_, b.mem, nullptr);
+      }
       b = Buf{};
     }
   }
@@ -277,7 +278,7 @@ class VulkanDevice final : public Device {
     Buf &b = bufs_.at(id);
     if (offset + bytes > b.size) throw std::runtime_error("write_buffer out of range");
     if (bytes == 0) return;
-    if (!b.staged) {
+    if (direct(b)) {
       std::memcpy(static_cast<uint8_t *>(b.map) + offset, src, bytes);
       return;
     }
@@ -297,7 +298,7 @@ class VulkanDevice final : public Device {
     const uint8_t *s = static_cast<const uint8_t *>(src);
     uint8_t *d;
     Stage *st = nullptr;
-    if (!b.staged) {
+    if (direct(b)) {
       d = static_cast<uint8_t *>(b.map) + offset;
     } else {
       st = &stage_space(bytes);
@@ -320,7 +321,7 @@ class VulkanDevice final : public Device {
     if (offset + bytes > b.size) throw std::runtime_error("zero_buffer out of range");
     if (offset % 4 != 0 || bytes % 4 != 0) throw std::runtime_error("zero_buffer: not a multiple of 4");
     if (bytes == 0) return;
-    if (!b.staged) {
+    if (direct(b)) {
       std::memset(static_cast<uint8_t *>(b.map) + offset, 0, bytes);
       return;
     }
@@ -332,6 +333,7 @@ class VulkanDevice final : public Device {
     if (offset + bytes > b.size) throw std::runtime_error("read_buffer out of range");
     if (bytes == 0) return;
     if (!b.staged) {
+      if (!inflight_.empty()) submit();  // work in flight may still write it
       std::memcpy(dst, static_cast<const uint8_t *>(b.map) + offset, bytes);
       return;
     }
@@ -419,14 +421,17 @@ class VulkanDevice final : public Device {
     mark_time();
   }
 
-  // Runs the staged copies, then the recorded work, and waits for both.
-  void submit() override {
+  // Starts the staged copies, then the recorded work, without waiting.  Later batches
+  // are ordered after it: they start with a barrier, and their writes to mapped buffers
+  // go through staging copies while it runs (direct()).
+  void flush() override {
     if (!recording_ && !uploading_) return;
     VkCommandBuffer cbs[2];
     uint32_t n = 0;
     if (uploading_) {
       barrier(ucmd_);
-      if (timing_) vkCmdWriteTimestamp(ucmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qpool_, kQueries + 1);
+      if (timing_ && uq_ != UINT32_MAX)
+        vkCmdWriteTimestamp(ucmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qpool_, kQueries + 2 * uq_ + 1);
       check(vkEndCommandBuffer(ucmd_), "vkEndCommandBuffer");
       cbs[n++] = ucmd_;
     }
@@ -435,34 +440,76 @@ class VulkanDevice final : public Device {
       check(vkEndCommandBuffer(cmd_), "vkEndCommandBuffer");
       cbs[n++] = cmd_;
     }
+    VkFence f;
+    if (!free_fences_.empty()) {
+      f = free_fences_.back();
+      free_fences_.pop_back();
+    } else {
+      VkFenceCreateInfo fci{};
+      fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+      check(vkCreateFence(device_, &fci, nullptr, &f), "vkCreateFence");
+    }
     VkSubmitInfo si{};
     si.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = n;
     si.pCommandBuffers    = cbs;
-    check(vkQueueSubmit(queue_, 1, &si, fence_), "vkQueueSubmit");
-    check(vkWaitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX), "vkWaitForFences");
-    vkResetFences(device_, 1, &fence_);
-    if (timing_) collect_times();
-    if (uploading_) vkResetCommandBuffer(ucmd_, 0);
-    if (recording_) {
-      vkResetCommandBuffer(cmd_, 0);
-      vkResetDescriptorPool(device_, dpool_, 0);
-    }
+    check(vkQueueSubmit(queue_, 1, &si, f), "vkQueueSubmit");
+    InFlight b;
+    b.cmd     = cmd_;
+    b.ucmd    = ucmd_;
+    b.fence   = f;
+    b.rec     = recording_;
+    b.up      = uploading_;
+    b.q_first = q_first_;
+    b.q_end   = q_used_;
+    b.uq      = uq_;
+    inflight_.push_back(b);
+    cmd_       = take_cmd();
+    ucmd_      = take_cmd();
     recording_ = uploading_ = false;
+  }
+  // flush(), then waits for every batch in flight.
+  void submit() override {
+    flush();
+    if (inflight_.empty()) return;
+    std::vector<VkFence> fences;
+    for (const InFlight &b : inflight_) fences.push_back(b.fence);
+    check(
+        vkWaitForFences(device_, static_cast<uint32_t>(fences.size()), fences.data(), VK_TRUE, UINT64_MAX),
+        "vkWaitForFences");
+    for (const InFlight &b : inflight_) {
+      if (timing_) collect_times(b);
+      vkResetFences(device_, 1, &b.fence);
+      free_fences_.push_back(b.fence);
+      vkResetCommandBuffer(b.cmd, 0);
+      vkResetCommandBuffer(b.ucmd, 0);
+      free_cmds_.push_back(b.cmd);
+      free_cmds_.push_back(b.ucmd);
+    }
+    inflight_.clear();
+    vkResetDescriptorPool(device_, dpool_, 0);
+    q_used_  = 0;
+    uq_next_ = 0;
+    for (const auto &d : dead_) {
+      vkDestroyBuffer(device_, d.first, nullptr);
+      vkFreeMemory(device_, d.second, nullptr);
+    }
+    dead_.clear();
     recycle_stages();
   }
 
   bool enable_timing() override {
     if (ts_bits_ == 0 || props_.limits.timestampPeriod <= 0.0f) return false;
     if (qpool_ == VK_NULL_HANDLE) {
-      if (recording_ || uploading_) submit();
+      submit();
       VkQueryPoolCreateInfo qi{};
       qi.sType      = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
       qi.queryType  = VK_QUERY_TYPE_TIMESTAMP;
-      qi.queryCount = kQueries + 2;  // the work's, then the staged copies' begin and end
+      qi.queryCount = kQueries + 2 * kUpPairs;  // the work's, then the staged copies' begin and end
       check(vkCreateQueryPool(device_, &qi, nullptr, &qpool_), "vkCreateQueryPool");
     }
     timing_ = true;
+    q_stage_.assign(kQueries, 0);
     reset_timing();
     return true;
   }
@@ -559,7 +606,33 @@ class VulkanDevice final : public Device {
     void *map          = nullptr;
     size_t size = 0, used = 0;
   };
-  enum : uint32_t { kQueries = 4096 };  // timestamps per batch
+  enum : uint32_t { kQueries = 4096, kUpPairs = 64 };  // timestamps until a wait
+
+  // A batch submitted by flush() and not waited for yet.
+  struct InFlight {
+    VkCommandBuffer cmd = VK_NULL_HANDLE, ucmd = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    bool rec = false, up = false;
+    uint32_t q_first = 0, q_end = 0;  // its work's timestamps
+    uint32_t uq = UINT32_MAX;         // its staged copies' pair of timestamps
+  };
+  // Host writes go straight into a mapped buffer only when no batch in flight may use it.
+  bool direct(const Buf &b) const { return !b.staged && inflight_.empty(); }
+  VkCommandBuffer take_cmd() {
+    if (!free_cmds_.empty()) {
+      VkCommandBuffer c = free_cmds_.back();
+      free_cmds_.pop_back();
+      return c;
+    }
+    VkCommandBufferAllocateInfo cai{};
+    cai.sType              = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cai.commandPool        = cmdpool_;
+    cai.level              = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cai.commandBufferCount = 1;
+    VkCommandBuffer c;
+    check(vkAllocateCommandBuffers(device_, &cai, &c), "vkAllocateCommandBuffers");
+    return c;
+  }
 
   uint32_t find_type(uint32_t bits, VkMemoryPropertyFlags want, VkMemoryPropertyFlags forbid) const {
     for (uint32_t i = 0; i < memprops_.memoryTypeCount; ++i) {
@@ -633,9 +706,13 @@ class VulkanDevice final : public Device {
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     check(vkBeginCommandBuffer(ucmd_, &bi), "vkBeginCommandBuffer");
-    if (timing_) {
-      vkCmdResetQueryPool(ucmd_, qpool_, kQueries, 2);
-      vkCmdWriteTimestamp(ucmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qpool_, kQueries);
+    // After the batches in flight (their reads of what these copies overwrite).
+    if (!inflight_.empty()) barrier(ucmd_);
+    uq_ = UINT32_MAX;
+    if (timing_ && uq_next_ < kUpPairs) {
+      uq_ = uq_next_++;
+      vkCmdResetQueryPool(ucmd_, qpool_, kQueries + 2 * uq_, 2);
+      vkCmdWriteTimestamp(ucmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qpool_, kQueries + 2 * uq_);
     }
     uploading_ = true;
   }
@@ -645,29 +722,28 @@ class VulkanDevice final : public Device {
     if (!timing_) return;
     if (q_used_ >= kQueries) return;  // more commands than queries: the rest go untimed
     vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qpool_, q_used_);
-    q_stage_.push_back(stage_);
+    q_stage_[q_used_] = stage_;
     ++q_used_;
   }
-  void collect_times() {
+  void collect_times(const InFlight &b) {
     const uint64_t mask = ts_bits_ >= 64 ? ~uint64_t{0} : ((uint64_t{1} << ts_bits_) - 1);
     const double period = static_cast<double>(props_.limits.timestampPeriod);
-    if (uploading_) {
+    if (b.up && b.uq != UINT32_MAX) {
       uint64_t t[2];
-      if (vkGetQueryPoolResults(device_, qpool_, kQueries, 2, sizeof(t), t, sizeof(uint64_t),
+      if (vkGetQueryPoolResults(device_, qpool_, kQueries + 2 * b.uq, 2, sizeof(t), t, sizeof(uint64_t),
                                 VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT)
           == VK_SUCCESS)
         stage_ns_[GPU_STAGE_UPLOAD] += static_cast<double>((t[1] - t[0]) & mask) * period;
     }
-    if (recording_ && q_used_ > 1) {
-      std::vector<uint64_t> t(q_used_);
-      if (vkGetQueryPoolResults(device_, qpool_, 0, q_used_, t.size() * sizeof(uint64_t), t.data(),
-                                sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT)
+    if (b.rec && b.q_end > b.q_first + 1) {
+      std::vector<uint64_t> t(b.q_end - b.q_first);
+      if (vkGetQueryPoolResults(device_, qpool_, b.q_first, static_cast<uint32_t>(t.size()),
+                                t.size() * sizeof(uint64_t), t.data(), sizeof(uint64_t),
+                                VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT)
           == VK_SUCCESS)
-        for (uint32_t i = 1; i < q_used_; ++i)
-          stage_ns_[q_stage_[i - 1]] += static_cast<double>((t[i] - t[i - 1]) & mask) * period;
+        for (size_t i = 1; i < t.size(); ++i)
+          stage_ns_[q_stage_[b.q_first + i]] += static_cast<double>((t[i] - t[i - 1]) & mask) * period;
     }
-    q_used_ = 0;
-    q_stage_.clear();
   }
   struct Pipe {
     VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
@@ -715,12 +791,13 @@ class VulkanDevice final : public Device {
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     check(vkBeginCommandBuffer(cmd_, &bi), "vkBeginCommandBuffer");
-    recording_ = true;
-    if (timing_) {
-      vkCmdResetQueryPool(cmd_, qpool_, 0, kQueries);
-      vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qpool_, 0);
-      q_used_ = 1;
-      q_stage_.clear();
+    recording_       = true;
+    overlap_started_ = false;  // the batch's first dispatch waits for the batches before
+    q_first_         = q_used_;
+    if (timing_ && q_used_ < kQueries) {
+      vkCmdResetQueryPool(cmd_, qpool_, q_used_, kQueries - q_used_);
+      vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qpool_, q_used_);
+      ++q_used_;
     }
   }
 
@@ -756,6 +833,11 @@ class VulkanDevice final : public Device {
 
   void shutdown() {
     if (device_ != VK_NULL_HANDLE) {
+      try {
+        submit();
+      } catch (...) {
+      }
+      for (VkFence f : free_fences_) vkDestroyFence(device_, f, nullptr);
       for (size_t i = 0; i < texs_.size(); ++i) destroy_texture(static_cast<TextureId>(i));
       for (size_t i = 0; i < bufs_.size(); ++i) destroy_buffer(static_cast<BufferId>(i));
       for (Pipe &p : pipes_) {
@@ -767,7 +849,6 @@ class VulkanDevice final : public Device {
       free_stage(readback_);
       if (qpool_ != VK_NULL_HANDLE) vkDestroyQueryPool(device_, qpool_, nullptr);
       vkDestroyDescriptorPool(device_, dpool_, nullptr);
-      vkDestroyFence(device_, fence_, nullptr);
       vkDestroyCommandPool(device_, cmdpool_, nullptr);
       vkDestroyDevice(device_, nullptr);
       device_ = VK_NULL_HANDLE;
@@ -793,7 +874,6 @@ class VulkanDevice final : public Device {
   VkQueue queue_          = VK_NULL_HANDLE;
   VkCommandPool cmdpool_  = VK_NULL_HANDLE;
   VkCommandBuffer cmd_    = VK_NULL_HANDLE;
-  VkFence fence_          = VK_NULL_HANDLE;
   VkDescriptorPool dpool_ = VK_NULL_HANDLE;
   bool recording_         = false;
   VkCommandBuffer ucmd_   = VK_NULL_HANDLE;  // the batch's staged copies, run before cmd_
@@ -806,8 +886,13 @@ class VulkanDevice final : public Device {
   bool timing_       = false;
   bool overlap_ = false, overlap_started_ = false;
   uint32_t stage_  = 0;
-  uint32_t q_used_ = 0;
-  std::vector<uint32_t> q_stage_;
+  uint32_t q_used_ = 0, q_first_ = 0;
+  uint32_t uq_ = UINT32_MAX, uq_next_ = 0;
+  std::vector<uint32_t> q_stage_;  // the stage of each work timestamp's command
+  std::vector<InFlight> inflight_;
+  std::vector<VkCommandBuffer> free_cmds_;
+  std::vector<VkFence> free_fences_;
+  std::vector<std::pair<VkBuffer, VkDeviceMemory>> dead_;  // destroyed while in flight
   std::vector<double> stage_ns_;
   std::vector<Buf> bufs_;
   std::vector<Pipe> pipes_;

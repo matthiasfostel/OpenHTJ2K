@@ -25,8 +25,9 @@ class GpuHtDecoder {
   // Records the decoding of t's deferred code-blocks of components 0..nc-1 into tile's
   // planes; call after tile.upload(t, nc), before the work that reads the planes.
   void decode(const open_htj2k::subband_tile &t, const GpuTile &tile, uint16_t nc);
-  // After the recorded work ran: throws if a block was malformed (as the library would),
-  // and warns once if one needed its magnitude exponent clamped.
+  // After the recorded work ran (of every decode() since the last check): throws if a
+  // block was malformed (as the library would), and warns once if one needed its
+  // magnitude exponent clamped.
   void check();
   // Blocks and bytes decoded so far.
   uint64_t blocks() const { return blocks_; }
@@ -51,8 +52,16 @@ class GpuHtDecoder {
   BufferId dummy_[3] = {UINT32_MAX, UINT32_MAX, UINT32_MAX};
   size_t jobs_cap_ = 0, bytes_cap_ = 0, status_cap_ = 0;
   uint32_t params_slots_ = 0;
-  uint32_t pending_      = 0;  // jobs of the last decode() not yet checked
-  bool warned_           = false;
+  // The status words of the decode() calls not yet checked.
+  struct Segment {
+    BufferId buf;
+    size_t offset;
+    uint32_t n;
+  };
+  std::vector<Segment> segments_;
+  std::vector<BufferId> old_status_;  // full status buffers, until check()
+  size_t status_used_ = 0;
+  bool warned_        = false;
   uint64_t blocks_ = 0, bytes_ = 0;
 };
 
