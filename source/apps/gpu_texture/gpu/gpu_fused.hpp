@@ -34,7 +34,7 @@ class FusedPass {
     float flat_threshold = 1.0f;
     EncodeOptions enc;
     bool gpu_decode       = false;  // tiles carry deferred HT code-blocks: decode them on the GPU
-    uint32_t region_batch = 8;      // strips: dispatch the fused regions in at least this many rows
+    uint32_t region_batch = 16;     // strips: dispatch the fused regions in at least this many rows
   };
   FusedPass(Device &dev, const Options &opt);
   ~FusedPass();
@@ -103,6 +103,9 @@ class FusedPass {
 // false; other code-blocks are decoded by the library on the CPU), the fused pass (stages
 // 3 and 4), then the coarse mips.  With a device that samples the format, the texture
 // is also uploaded through buffer -> texture copies (exercising that path).
+// Whether the pipeline decodes the HT code-blocks on the GPU (PipelineOptions::block_decode).
+bool gpu_block_decode(const PipelineOptions &opt);
+
 TextureResult run_gpu_pipeline(const std::vector<uint8_t> &codestream, const PipelineOptions &opt,
                                Device &dev);
 

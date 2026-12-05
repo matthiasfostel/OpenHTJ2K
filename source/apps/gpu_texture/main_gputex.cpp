@@ -71,12 +71,13 @@ void usage(const char *prog) {
       "  -gpu_verify_int16       check the 16-bit subband upload (expanded on the GPU), bit for bit\n"
       "  -bench N                time N runs after a warm-up (with -gpu: GPU time by stage), and\n"
       "                          the library's decode to RGB as the baseline; no output files\n"
-      "  -cpu_decode             with -gpu: decode the code-blocks on the CPU (stage 2 stays on the CPU)\n"
+      "  -cpu_decode, -gpu_decode  with -gpu: decode the HT code-blocks on the CPU / on the GPU\n"
+      "                          (default: the CPU with 4 or more -threads, else the GPU)\n"
       "  -float_upload           with -gpu: upload CPU-decoded subbands as floats, not 16-bit integers\n"
       "  -strip_rows N           with -gpu: hand the finest levels to the GPU in strips of N rows while\n"
-      "                          the rest decodes (default 128; 0: the whole tile at once)\n"
+      "                          the rest decodes (default 512; 0: the whole tile at once)\n"
       "  -region_batch N         with strips: run the texture regions in batches of at least N rows of\n"
-      "                          32x32 regions (default 8)\n",
+      "                          32x32 regions (default 16)\n",
       prog, prog);
 }
 
@@ -269,8 +270,10 @@ int bench(const std::vector<uint8_t> &cs, const PipelineOptions &opt, bool use_g
   std::printf("bench: %ux%u -> %s, %zu mips, %d runs after a warm-up: median (min) in ms\n", last.width,
               last.height, opt.format == TexFormat::BC1 ? "BC1" : "ETC2", last.mips.size(), runs);
   std::printf("  pipeline end to end             %9.2f (%.2f)\n", total.median(), total.min());
-  std::printf("    CPU: parse, non-HT blocks     %9.2f (%.2f)   threads %u\n", cpu.median(), cpu.min(),
-              opt.threads);
+  std::printf(
+      "    CPU: parse, CPU-decoded blocks %8.2f (%.2f)   threads %u%s\n", cpu.median(), cpu.min(),
+      opt.threads,
+      use_gpu ? (last.stats.blocks_on_gpu ? ", HT blocks on the GPU" : ", HT blocks on the CPU") : "");
   if (use_gpu) {
     std::printf("    pipeline creation, not above  %9.2f (%.2f)\n", setup.median(), setup.min());
     std::printf("  host side (wall clock):\n");
@@ -727,7 +730,9 @@ int main(int argc, char *argv[]) {
     else if (a == "-float_upload")
       opt.int16_upload = false;
     else if (a == "-cpu_decode")
-      opt.gpu_decode = false;
+      opt.block_decode = PipelineOptions::BlockDecode::Cpu;
+    else if (a == "-gpu_decode")
+      opt.block_decode = PipelineOptions::BlockDecode::Gpu;
     else if (a == "-gpu")
       use_gpu = true;
     else if (a == "-backend")

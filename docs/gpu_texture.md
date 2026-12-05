@@ -186,7 +186,7 @@ cmake -B build -DOPENHTJ2K_GPUTEX_VULKAN=ON -DOPENHTJ2K_GPUTEX_WEBGPU=ON \
       -DOPENHTJ2K_VULKAN_INCLUDE_DIR=/path/to/Vulkan-Headers/include \
       -DOPENHTJ2K_DAWN_DIR=/path/to/webgpu-dawn-138.0.7204.168-linux-x86_64
 open_htj2k_gputex -i in.j2c -gpu -o out.ktx   # stages 2 (HT blocks), 3 and 4 on the GPU
-open_htj2k_gputex -i in.j2c -gpu -cpu_decode -o out.ktx   # stage 2 on the CPU
+open_htj2k_gputex -i in.j2c -gpu -cpu_decode -o out.ktx   # HT blocks on the CPU (-gpu_decode: on the GPU)
 open_htj2k_gputex -i in.j2c -gpu_verify_decode   # GPU HT block decoder vs the library, bit for bit
 open_htj2k_gputex -i in.j2c -gpu_verify_int16    # 16-bit subband upload vs the library, bit for bit
 open_htj2k_gputex -i in.j2c -gpu_verify      # GPU synthesis vs the CPU reference
@@ -204,13 +204,13 @@ staging buffers; `GPUTEX_VK_STAGING=1` forces that path on any device (for testi
 
 **Strips: the GPU works while the CPU decodes.** Single-tile images are the common case,
 and there the CPU decoding all code-blocks and the GPU work ran one after the other. With
-`-gpu`, the library now hands the tile over in strips (`-strip_rows N`, default 128; 0
+`-gpu`, the library now hands the tile over in strips (`-strip_rows N`, default 512; 0
 turns it off). First come every plane the synthesis reads whole: all but the two finest
 levels of a luma-like component, and all but the finest of chroma. Then the finest levels
 come in strips, top to bottom. After each step the pipeline uploads the rows that became
 final, decodes that step's HT blocks, synthesizes the coarse LL planes once they are
 complete, and runs the rows of fused regions whose subband rows, with the 9/7 filter's
-halo, are final, in batches of at least 8 rows of regions (`-region_batch`; smaller
+halo, are final, in batches of at least 16 rows of regions (`-region_batch`; smaller
 dispatches leave a large GPU idle for most of their last wave). `Device::flush()` starts that work without waiting, so the CPU decodes
 the next strip meanwhile; only the last step waits. On Vulkan, batches in flight each have
 their own command buffers and fence, later batches start with a barrier, and host writes
@@ -295,19 +295,27 @@ Notes:
 
 ## Timings on an RX 7800 XT
 
-2048×2048 RGB, BC1 with 12 mips, `-bench 10 -threads 8`, Vulkan, 2026-12-04 (medians, ms):
+2048×2048 RGB, BC1 with 12 mips, Vulkan, `-bench 10 -threads 0` (16 threads), 2026-12-05
+(medians, ms; the library's decode to RGB with auto threads for comparison):
 
-| Stream | `-gpu` end to end | GPU HT decoding | `-cpu_decode` | Library decode to RGB |
-|---|---|---|---|---|
-| HT, cleanup only (q90) | 10.2 | 1.8 | ~19 | 12.1 |
-| HT, with SigProp/MagRef | 15.0 | 5.8 | ~20.5 | 13.3 |
-| HT, mosaic | 16.9 | 5.8 | ~21.5–24 | 13.4 |
+| Stream | `-gpu` (HT blocks on the GPU) | `-gpu -cpu_decode` | Library decode to RGB |
+|---|---|---|---|
+| Part 1 mosaic | 22.5 (all blocks on the CPU) | — | ~32 |
+| HT mosaic | 17.0 | 13.0 | ~13.6 |
+| HT, with SigProp/MagRef | 14.7 | 10.4 | |
+| HT, cleanup only (q90) | 10.3 | 9.7 | |
+| HT, lossless | 19.5 | 12.6 | |
 
-The rest of the GPU time is the fused regions (~4 ms) and the synthesis; the host adds the
-CPU parse (2–4 ms) and the readback (~1 ms). Decoding the HT blocks on the CPU costs only
-1–4 ms on 8 threads; `-cpu_decode` lost ~6 ms uploading 67 MB of float subbands (writing
-and the GPU copy), which the 16-bit upload halves (not yet measured on this GPU). Part 1
-streams take the `-cpu_decode` route for every block.
+With 16 threads the CPU decodes HT blocks faster than the GPU kernel (whose serial
+passes leave it latency-bound), and with the strips the CPU work overlaps the GPU's. So
+`-gpu` now decodes HT blocks on the CPU when it has 4 or more threads, and on the GPU
+otherwise (`-cpu_decode` / `-gpu_decode` force one; the threshold of 4 is a guess, still
+to be checked on few threads). The strips default to 512 rows and the region batches to
+16 rows: on these two files the sweep over 128/256/512 rows and 8/16/32-row batches put
+512 rows best or level, and the batch sizes within noise of each other.
+
+Earlier (2026-12-04, 8 threads, before the 16-bit upload, strips and kernel tuning): HT
+mosaic `-gpu` 16.9 ms, `-cpu_decode` 21.5–24 ms, Part 1 111.6 ms.
 
 ## Timing note
 

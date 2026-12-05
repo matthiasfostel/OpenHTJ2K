@@ -42,12 +42,16 @@ struct PipelineOptions {
   uint8_t reduce      = 0;
   uint32_t threads    = 1;
   bool capture_pixels = false;  // keep mip 0's pre-encode pixels (evaluation only)
-  bool gpu_decode     = true;   // GPU path: decode the HT code-blocks on the GPU (stage 2)
-  bool int16_upload   = true;   // GPU path: CPU-decoded subbands go up as 16-bit integers where exact
+  // GPU path: where the HT code-blocks are decoded (stage 2).  Auto: on the CPU when the
+  // decode has at least 4 threads, else on the GPU.  (RX 7800 XT, 16 threads: the CPU, with
+  // the strips overlapping the GPU work, was faster on every HT test file.)
+  enum class BlockDecode { Auto, Cpu, Gpu };
+  BlockDecode block_decode = BlockDecode::Auto;
+  bool int16_upload        = true;  // GPU path: CPU-decoded subbands go up as 16-bit integers where exact
   // GPU path: decode and process the finest levels in strips of this many rows (0: off),
   // and run the texture regions in batches of at least this many rows of 32x32 regions.
-  uint32_t strip_rows   = 128;
-  uint32_t region_batch = 8;
+  uint32_t strip_rows   = 512;
+  uint32_t region_batch = 16;
 };
 
 // A float RGB image (0..255), for the small coarse mips.
@@ -76,6 +80,7 @@ struct PipelineStats {
   uint64_t regions = 0, regions_chroma_synth = 0;
   uint64_t blocks_mip0 = 0, blocks_flat = 0;
   uint64_t gpu_cblk_decoded = 0, gpu_cblk_bytes = 0;  // GPU path: HT code-blocks decoded there
+  bool blocks_on_gpu = false;                         // GPU path: HT code-blocks go to the GPU
   // GPU path, host side (wall clock): packing the planes for upload, writing them to the
   // device, waiting for submitted work, reading the blocks back.
   double t_host_pack_ms = 0, t_host_write_ms = 0, t_host_wait_ms = 0, t_host_readback_ms = 0;

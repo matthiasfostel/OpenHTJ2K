@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <stdexcept>
+#include <thread>
 
 #include "decoder.hpp"
 #include "gputex_kernels.hpp"
@@ -509,6 +510,19 @@ std::vector<float> FusedPass::mip1_rgb() const {
   return v;
 }
 
+bool gpu_block_decode(const PipelineOptions &opt) {
+  switch (opt.block_decode) {
+    case PipelineOptions::BlockDecode::Cpu:
+      return false;
+    case PipelineOptions::BlockDecode::Gpu:
+      return true;
+    default: {
+      const uint32_t threads = opt.threads != 0 ? opt.threads : std::thread::hardware_concurrency();
+      return threads < 4;
+    }
+  }
+}
+
 TextureResult run_gpu_pipeline(const std::vector<uint8_t> &codestream, const PipelineOptions &opt,
                                Device &dev) {
   if (opt.chroma_upsample != ChromaUpsample::Synth)
@@ -525,7 +539,7 @@ TextureResult run_gpu_pipeline(const std::vector<uint8_t> &codestream, const Pip
   fo.mips           = opt.mips;
   fo.flat_threshold = opt.flat_threshold;
   fo.enc            = opt.enc;
-  fo.gpu_decode     = opt.gpu_decode;
+  fo.gpu_decode     = gpu_block_decode(opt);
   fo.region_batch   = opt.region_batch;
   FusedPass pass(dev, fo);
   res.stats.t_setup_ms = ms_since(t_start);
@@ -542,9 +556,10 @@ TextureResult run_gpu_pipeline(const std::vector<uint8_t> &codestream, const Pip
   const uint8_t nl = static_cast<uint8_t>(levels - opt.reduce);
   double sink_ms   = 0;
   open_htj2k::subband_options so;
-  so.defer_ht           = opt.gpu_decode;
-  so.skip_unused_planes = true;              // planes without CPU-decoded blocks are zeroed on the GPU
-  so.int16_planes       = opt.int16_upload;  // expanded to floats on the GPU
+  so.defer_ht             = fo.gpu_decode;
+  res.stats.blocks_on_gpu = fo.gpu_decode;
+  so.skip_unused_planes   = true;              // planes without CPU-decoded blocks are zeroed on the GPU
+  so.int16_planes         = opt.int16_upload;  // expanded to floats on the GPU
   // Strips: the planes the synthesis reads whole first (all but the luma-like finest two
   // levels and the chroma finest level), then the rest top to bottom, so that the GPU
   // works on the regions of one strip while the library decodes the next.
