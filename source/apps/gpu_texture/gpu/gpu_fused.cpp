@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <stdexcept>
 
 #include "decoder.hpp"
@@ -280,6 +281,10 @@ void FusedPass::open_tile(const open_htj2k::subband_tile &t, uint16_t nc, bool y
   fp.flags          = 2u | (opt_.debug_pixels ? 1u : 0u) | (opt_.reference ? 4u : 0u)
              | (opt_.format == TexFormat::ETC2 ? 8u : 0u) | (opt_.hints ? 16u : 0u)
              | (opt_.enc.luma_fit ? 32u : 0u) | (opt_.enc.both_flips ? 64u : 0u);
+  // GPUTEX_NO_ENCODE=1 (timing only, the texture is left empty): the fused regions
+  // synthesize their pixels but encode no blocks, to time the two apart.
+  if (const char *ne = std::getenv("GPUTEX_NO_ENCODE"))
+    if (*ne != 0 && *ne != '0') fp.flags &= ~2u;
   fp.bw0           = bw0_;
   fp.bw1           = bw1_;
   fp.refine        = static_cast<uint32_t>(opt_.enc.refine_iters);
