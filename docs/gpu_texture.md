@@ -70,6 +70,8 @@ before encoding. Mip 0 and mip 1 exist only per region.
   with deferred HT blocks goes whole in step 0 (the GPU decodes all of them at once; in
   strips its HT kernel ran 4× slower). The thread pool decodes the blocks in step order
   without stopping between steps, so the sink overlaps the next step's decoding.
+  `strip_halo` puts each code-block into the strip that first needs it (its rows minus
+  the consumer's filter reach), so the regions of a strip can run right after it.
 
 ## Usage
 
@@ -208,7 +210,8 @@ levels of a luma-like component, and all but the finest of chroma. Then the fine
 come in strips, top to bottom. After each step the pipeline uploads the rows that became
 final, decodes that step's HT blocks, synthesizes the coarse LL planes once they are
 complete, and runs the rows of fused regions whose subband rows, with the 9/7 filter's
-halo, are final. `Device::flush()` starts that work without waiting, so the CPU decodes
+halo, are final, in batches of at least 8 rows of regions (`-region_batch`; smaller
+dispatches leave a large GPU idle for most of their last wave). `Device::flush()` starts that work without waiting, so the CPU decodes
 the next strip meanwhile; only the last step waits. On Vulkan, batches in flight each have
 their own command buffers and fence, later batches start with a barrier, and host writes
 to mapped buffers go through staging copies while work is in flight. Textures are

@@ -76,7 +76,7 @@ void usage(const char *prog) {
       "  -strip_rows N           with -gpu: hand the finest levels to the GPU in strips of N rows while\n"
       "                          the rest decodes (default 128; 0: the whole tile at once)\n"
       "  -region_batch N         with strips: run the texture regions in batches of at least N rows of\n"
-      "                          32x32 regions (default 16)\n",
+      "                          32x32 regions (default 8)\n",
       prog, prog);
 }
 

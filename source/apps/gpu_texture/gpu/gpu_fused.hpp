@@ -34,7 +34,7 @@ class FusedPass {
     float flat_threshold = 1.0f;
     EncodeOptions enc;
     bool gpu_decode       = false;  // tiles carry deferred HT code-blocks: decode them on the GPU
-    uint32_t region_batch = 16;     // strips: dispatch the fused regions in at least this many rows
+    uint32_t region_batch = 8;     // strips: dispatch the fused regions in at least this many rows
   };
   FusedPass(Device &dev, const Options &opt);
   ~FusedPass();

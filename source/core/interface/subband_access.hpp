@@ -166,6 +166,10 @@ struct subband_options {
   // the thread pool goes on with the next step while the sink runs.
   uint32_t strip_rows = 0;
   std::function<bool(uint16_t, uint8_t)> strip_plane;
+  // How far the caller reads below the rows it produces, in subband rows (a synthesis
+  // filter's reach): a code-block goes into the strip that first needs it, so that the
+  // rows of strip k can be finished right after it.  0: the strip of its own rows.
+  uint32_t strip_halo = 0;
 };
 
 // The tables of the HT cleanup pass decoder: the CxtVLC tables of the initial and the

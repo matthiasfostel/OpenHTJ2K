@@ -47,7 +47,7 @@ struct PipelineOptions {
   // GPU path: decode and process the finest levels in strips of this many rows (0: off),
   // and run the texture regions in batches of at least this many rows of 32x32 regions.
   uint32_t strip_rows   = 128;
-  uint32_t region_batch = 16;
+  uint32_t region_batch = 8;
 };
 
 // A float RGB image (0..255), for the small coarse mips.

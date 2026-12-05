@@ -408,7 +408,11 @@ void decode_tile_subbands(j2k_tile &tile, j2k_main_header &hdr, uint16_t tile_id
             const size_t off = static_cast<size_t>(by0 - pl.y0) * pl.stride + (block->get_pos0().x - pl.x0);
             uint32_t step    = 0;
             if (strip_res) {
-              const uint64_t row = static_cast<uint64_t>(by0 - pl.y0) << row_shift;
+              // The strip of the first finest-resolution row whose consumer reads this
+              // block: strip_halo subband rows above its own.
+              const uint32_t rel = by0 - pl.y0;
+              const uint32_t up  = rel > options.strip_halo ? rel - options.strip_halo : 0U;
+              const uint64_t row = static_cast<uint64_t>(up) << row_shift;
               step               = 1 + static_cast<uint32_t>(row / options.strip_rows);
               num_steps          = std::max(num_steps, step + 1);
             }

@@ -517,6 +517,7 @@ TextureResult run_gpu_pipeline(const std::vector<uint8_t> &codestream, const Pip
   // levels and the chroma finest level), then the rest top to bottom, so that the GPU
   // works on the regions of one strip while the library decodes the next.
   so.strip_rows  = opt.strip_rows;
+  so.strip_halo  = 8;  // what region_ready() asks of the finest two levels
   so.strip_plane = [&](uint16_t c, uint8_t r) {
     const bool luma_like = !ycc || c == 0;
     return r + (luma_like ? 2u : 1u) > nl;
