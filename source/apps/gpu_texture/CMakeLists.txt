@@ -20,7 +20,7 @@ if(OPENHTJ2K_GPUTEX_VULKAN OR OPENHTJ2K_GPUTEX_WEBGPU)
   endif()
 
   # <file>:<entry> of every kernel.
-  set(_gputex_kernels "synth.slang:synth_level" "fused.slang:fused_region" "coarse.slang:coarse_gather"
+  set(_gputex_kernels "synth.slang:synth_level" "fused.slang:fused_region" "fused.slang:fused_encode" "coarse.slang:coarse_gather"
                       "coarse.slang:coarse_downsample" "coarse.slang:coarse_encode" "ht_decode.slang:ht_decode"
                       "ht_decode_small.slang:ht_decode_small" "ht_decode_cleanup.slang:ht_decode_cleanup"
                       "expand.slang:expand_int16")

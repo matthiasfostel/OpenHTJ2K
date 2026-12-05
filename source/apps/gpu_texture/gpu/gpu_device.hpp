@@ -128,7 +128,8 @@ enum GpuStage : uint32_t {
   GPU_STAGE_EXPAND,      // 16-bit subbands to floats
   GPU_STAGE_HT,          // HT block decoding
   GPU_STAGE_SYNTH,       // synthesis of the LL planes
-  GPU_STAGE_FUSED,       // fused regions: last levels, mips 0 and 1, block encoding
+  GPU_STAGE_FUSED,       // fused regions: last levels, pixels of mips 0 and 1
+  GPU_STAGE_ENCODE,      // the blocks of mips 0 and 1
   GPU_STAGE_COARSE,      // coarse mips: gather, downsample, encode
   GPU_STAGE_TEXTURE,     // buffer -> texture copies
   GPU_NUM_STAGES

@@ -33,9 +33,9 @@ struct FusedParams {
   int32_t ox0, oy0, ox1, oy1;
   uint32_t w0, h0, w1, h1;
   uint32_t nc, ycc, transformation, gy0;  // gy0: the dispatch's first row of regions
-  uint32_t out0, out1, pad1, pad2;
+  uint32_t out0, out1, pix1, pad2;
   uint32_t flags, bw0, bw1, refine;
-  uint32_t blk0, blk1, pad3, pad4;
+  uint32_t blk0, blk1, pitch0, pitch1;
   float flat_thr, planar_energy;
   uint32_t nl, pad5;
 };
@@ -74,8 +74,12 @@ FusedPass::FusedPass(Device &dev, const Options &opt) : dev_(dev), opt_(opt), ti
   const std::vector<BindingKind> fl = {BindingKind::Uniform,          BindingKind::StorageRead,
                                        BindingKind::StorageRead,      BindingKind::StorageRead,
                                        BindingKind::StorageReadWrite, BindingKind::StorageReadWrite};
-  fused_                            = dev_.create_pipeline(kernel_fused_region(), fl);
-  params_                           = dev_.create_buffer(fused_slot() * kFusedSlots, BufferKind::Uniform);
+  // ... and the pixels between the two fused kernels.
+  std::vector<BindingKind> fl7 = fl;
+  fl7.push_back(BindingKind::StorageReadWrite);
+  fused_  = dev_.create_pipeline(kernel_fused_region(), fl7);
+  fenc_   = dev_.create_pipeline(kernel_fused_encode(), fl7);
+  params_ = dev_.create_buffer(fused_slot() * kFusedSlots, BufferKind::Uniform);
   fp_.reset(new FusedParams());
   const std::vector<BindingKind> &cl = fl;
   gather_                            = dev_.create_pipeline(kernel_coarse_gather(), cl);
@@ -89,6 +93,7 @@ FusedPass::~FusedPass() {
   if (out_ != UINT32_MAX) dev_.destroy_buffer(out_);
   if (blocks_ != UINT32_MAX) dev_.destroy_buffer(blocks_);
   if (images_ != UINT32_MAX) dev_.destroy_buffer(images_);
+  if (pix_ != UINT32_MAX) dev_.destroy_buffer(pix_);
   if (cparams_ != UINT32_MAX) dev_.destroy_buffer(cparams_);
 }
 
@@ -127,8 +132,15 @@ void FusedPass::start(const open_htj2k::subband_tile_component &c0, uint8_t nl) 
   const size_t npix   = opt_.debug_pixels ? (size_t{w0_} * h0_ + size_t{w1_} * h1_) * 3 : 1;
   out_                = dev_.create_buffer(npix * sizeof(float), BufferKind::Storage);
   blocks_             = dev_.create_buffer(std::max<size_t>(blk, 8), BufferKind::Storage);
-  images_             = dev_.create_buffer(std::max<size_t>(img, 1) * sizeof(float), BufferKind::Storage);
-  started_            = true;
+  // Mips 0 and 1 of three components as fp16 pairs (see pix in shaders/fused.slang).
+  pitch0_            = (w0_ + 1) / 2;
+  pitch1_            = opt_.mips ? (w1_ + 1) / 2 : 0;
+  pix1_              = 3 * pitch0_ * h0_;
+  const size_t words = size_t{3} * pitch0_ * h0_ + size_t{3} * pitch1_ * (opt_.mips ? h1_ : 0);
+  if (words > UINT32_MAX) throw std::runtime_error("image too large for 32-bit pixel offsets");
+  pix_     = dev_.create_buffer(std::max<size_t>(words, 1) * 4, BufferKind::Storage);
+  images_  = dev_.create_buffer(std::max<size_t>(img, 1) * sizeof(float), BufferKind::Storage);
+  started_ = true;
 }
 
 void FusedPass::tile(const open_htj2k::subband_tile &t, uint16_t nc, bool ycc) {
@@ -278,6 +290,9 @@ void FusedPass::open_tile(const open_htj2k::subband_tile &t, uint16_t nc, bool y
   fp.transformation = c0.transformation;
   fp.out0           = 0;
   fp.out1           = opt_.debug_pixels ? w0_ * h0_ * 3 : 0;
+  fp.pix1           = pix1_;
+  fp.pitch0         = pitch0_;
+  fp.pitch1         = pitch1_;
   fp.flags          = 2u | (opt_.debug_pixels ? 1u : 0u) | (opt_.reference ? 4u : 0u)
              | (opt_.format == TexFormat::ETC2 ? 8u : 0u) | (opt_.hints ? 16u : 0u)
              | (opt_.enc.luma_fit ? 32u : 0u) | (opt_.enc.both_flips ? 64u : 0u);
@@ -345,8 +360,20 @@ void FusedPass::dispatch_regions(uint32_t gy0, uint32_t n) {
                  {2, tdata(1), 0, 0},
                  {3, tdata(2), 0, 0},
                  {4, out_, 0, 0},
-                 {5, blocks_, 0, 0}},
+                 {5, blocks_, 0, 0},
+                 {6, pix_, 0, 0}},
                 gx_, n, 1);
+  if ((fp.flags & 3u) == 0) return;  // GPUTEX_NO_ENCODE
+  dev_.set_stage(GPU_STAGE_ENCODE);
+  dev_.dispatch(fenc_,
+                {{0, params_, at, sizeof(fp)},
+                 {1, tdata(0), 0, 0},
+                 {2, tdata(1), 0, 0},
+                 {3, tdata(2), 0, 0},
+                 {4, out_, 0, 0},
+                 {5, blocks_, 0, 0},
+                 {6, pix_, 0, 0}},
+                gx_, n, fp.w1 > 0 ? 2u : 1u);
 }
 
 // The buffer of component c of the tile, for the kernels' data0..2 bindings (WebGPU needs

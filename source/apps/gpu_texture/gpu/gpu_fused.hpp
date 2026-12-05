@@ -34,7 +34,7 @@ class FusedPass {
     float flat_threshold = 1.0f;
     EncodeOptions enc;
     bool gpu_decode       = false;  // tiles carry deferred HT code-blocks: decode them on the GPU
-    uint32_t region_batch = 8;     // strips: dispatch the fused regions in at least this many rows
+    uint32_t region_batch = 8;      // strips: dispatch the fused regions in at least this many rows
   };
   FusedPass(Device &dev, const Options &opt);
   ~FusedPass();
@@ -75,15 +75,16 @@ class FusedPass {
   uint32_t coarse_flags() const;
   Device &dev_;
   Options opt_;
-  PipelineId fused_, gather_, downsample_, encode_;
+  PipelineId fused_, fenc_, gather_, downsample_, encode_;
   GpuTile tile_;
   std::unique_ptr<GpuHtDecoder> ht_;
   double wait_ms_  = 0;
   BufferId params_ = UINT32_MAX, out_ = UINT32_MAX, blocks_ = UINT32_MAX;
-  BufferId images_ = UINT32_MAX, cparams_ = UINT32_MAX;
-  size_t cslot_ = 0;                 // next free slot of cparams_
-  size_t fslot_ = 0;                 // next free slot of params_
-  std::unique_ptr<FusedParams> fp_;  // the current tile's, but for gy0
+  BufferId images_ = UINT32_MAX, cparams_ = UINT32_MAX, pix_ = UINT32_MAX;
+  uint32_t pitch0_ = 0, pitch1_ = 0, pix1_ = 0;  // the pixels between the fused kernels
+  size_t cslot_ = 0;                             // next free slot of cparams_
+  size_t fslot_ = 0;                             // next free slot of params_
+  std::unique_ptr<FusedParams> fp_;              // the current tile's, but for gy0
   // The current tile, while its strips come in.
   bool tile_open_ = false, coarse_done_ = false, ycc_ = false;
   uint16_t nc_ = 0;

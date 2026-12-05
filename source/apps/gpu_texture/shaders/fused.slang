@@ -9,12 +9,13 @@
 //     half-resolution window gives mip 1 as well;
 //   - chroma components: one synthesis level from the full LL plane one level down;
 //   - the region's pixels of mips 0 and 1 kept in workgroup memory as fp16 pairs.
-// Output: the BC1 or ETC2 blocks of mips 0 and 1 (one invocation per 4x4 block: 64 for mip 0, 16
-// for mip 1), and on request the RGB pixels of mips 0 and 1 as debug images.
+// Output: the region's pixels of mips 0 and 1 (pix); fused_encode then writes the BC1 or
+// ETC2 blocks, and on request the RGB pixels of mips 0 and 1 as debug images.
 //
 // Workgroup memory (WebGPU baseline: 16 KB): SW 2112 floats (synthesis scratch: extended
-// window <= 40 x 40, half-resolution window <= 22 x 22) + PX 1920 words (pixels: 3 x
-// 32 x 32 + 3 x 16 x 16 fp16 values) = 16128 bytes.  256 invocations.
+// window <= 40 x 40, half-resolution window <= 22 x 22) = 8448 bytes.  256 invocations.
+// The pixels go to the pix buffer, and fused_encode (one invocation per block) encodes
+// them.
 
 struct PlaneDesc {
   uint offset;
@@ -46,12 +47,12 @@ struct FusedParams {
   int ox0, oy0, ox1, oy1;      // texture origins (absolute coordinates of texel 0) of mips 0 and 1
   uint w0, h0, w1, h1;         // sizes of mips 0 and 1
   uint nc, ycc, transformation, gy0;  // gy0: the dispatch's first row of regions
-  uint out0, out1, pad1, pad2;  // float offsets of the mip 0 and mip 1 debug images
+  uint out0, out1, pix1, pad2;  // float offsets of the mip 0 and mip 1 debug images; pix: mip 1's planes
   uint flags;                   // 1: debug images, 2: blocks, 4: reference encoder, 8: ETC2 (else BC1),
                                 // 16: wavelet hints, 32: ETC2 luma fit, 64: ETC2 both flips
   uint bw0, bw1;                // blocks per row of mips 0 and 1
   uint refine;                  // least-squares refinements of the guided encoder
-  uint blk0, blk1, pad3, pad4;  // word offsets of the mip 0 and mip 1 blocks
+  uint blk0, blk1, pitch0, pitch1;  // word offsets of the mip 0 and mip 1 blocks; pix: words per row
   float flat_thr, planar_energy;
   uint nl, pad5;
 };
@@ -64,6 +65,11 @@ struct FusedParams {
 [[vk::binding(3, 0)]] StructuredBuffer<float> data2;
 [[vk::binding(4, 0)]] RWStructuredBuffer<float> outbuf;
 [[vk::binding(5, 0)]] RWStructuredBuffer<uint> blocks;
+// The pixels of mips 0 and 1 between fused_region and fused_encode, per component (DC-free,
+// on the 8-bit scale, as fp16 pairs: two texels to a word, row pitch pitch0 / pitch1
+// words): mip 0 of component c at c * pitch0 * h0; mip 1 at pix1 + c * pitch1 * h1 (the
+// luma-like components; chroma's mip 1 is its LL plane, read straight away).
+[[vk::binding(6, 0)]] RWStructuredBuffer<uint> pix;
 
 import bc1;
 import etc2;
@@ -71,9 +77,7 @@ import etc2;
 static const int REGION = 32;
 static const int EXTMAX = 1600;  // (32 + 2 * 4)^2
 static const int W1BASE = 1600;  // half-resolution window, <= 22 x 22 (512 floats)
-static const int PXHALF = 1536;  // start of the mip 1 pixels in PX
 groupshared float SW[2112];
-groupshared uint PX[1920];
 
 static const float kAlpha = -1.586134342059924;
 static const float kBeta  = -0.052980118572961;
@@ -198,9 +202,11 @@ void synth(int u0, int u1, int v0, int v1, int wx0, int wx1, int wy0, int wy1, b
 }
 
 uint pack2(float a, float b) { return f32tof16(a) | (f32tof16(b) << 16); }
-float unpack_at(uint base, int i) {
-  uint w = PX[base + uint(i >> 1)];
-  return f16tof32((i & 1) != 0 ? (w >> 16) : (w & 0xffff));
+// Texel (x, y) of component c of mip k (texture coordinates) from pix.
+float pix_at(uint k, uint c, int x, int y) {
+  uint base = k == 0 ? c * P.pitch0 * P.h0 + uint(y) * P.pitch0 : P.pix1 + c * P.pitch1 * P.h1 + uint(y) * P.pitch1;
+  uint w    = pix[base + uint(x >> 1)];
+  return f16tof32((x & 1) != 0 ? (w >> 16) : (w & 0xffff));
 }
 
 // Component values (8-bit scale, DC-free) -> RGB on the 0..255 scale.
@@ -344,16 +350,17 @@ void fused_region(uint3 gid : SV_GroupID, uint3 ltid : SV_GroupThreadID) {
         SW[W1BASE + idx] = SW[(k + my) * W + q + mx];
       }
       GroupMemoryBarrierWithGroupSync();
-      // Mip 1 pixels of this component (fp16 pairs, 16 x 16).
+      // Mip 1 pixels of this component (fp16 pairs, 16 x 16), to pix.
       for (int p = int(tid); p < 128; p += 256) {
         int ly = p / 8, lx = (p - ly * 8) * 2;
         float v0 = 0.0, v1 = 0.0;
         int x = m1x0 + lx, y = m1y0 + ly;
-        if (y < m1y1) {
-          if (x < m1x1) v0 = SW[W1BASE + (y - lw.y0) * lw.w + (x - lw.x0)] * cp.unit * cp.g1;
+        int tx = x - P.ox1, ty = y - P.oy1;  // even: regions start on multiples of 8 texels
+        if (y < m1y1 && x < m1x1 && tx >= 0 && ty >= 0 && uint(tx) < P.w1 && uint(ty) < P.h1) {
+          v0 = SW[W1BASE + (y - lw.y0) * lw.w + (x - lw.x0)] * cp.unit * cp.g1;
           if (x + 1 < m1x1) v1 = SW[W1BASE + (y - lw.y0) * lw.w + (x + 1 - lw.x0)] * cp.unit * cp.g1;
+          pix[P.pix1 + c * P.pitch1 * P.h1 + uint(ty) * P.pitch1 + uint(tx >> 1)] = pack2(v0, v1);
         }
-        PX[PXHALF + c * 128 + uint(p)] = pack2(v0, v1);
       }
       // Level nl from the half-resolution window.
       synth(P.U0, P.U1, P.V0, P.V1, rx0, rx1, ry0, ry1, true, lw, cp.llsrc, cp.b0[0], cp.b0[1], cp.b0[2],
@@ -363,22 +370,41 @@ void fused_region(uint3 gid : SV_GroupID, uint3 ltid : SV_GroupThreadID) {
       synth(P.U0, P.U1, P.V0, P.V1, rx0, rx1, ry0, ry1, false, none, cp.llsrc, cp.b0[0], cp.b0[1], cp.b0[2],
             ltid.xy, W, mx, my);
     }
-    // Mip 0 pixels of this component (fp16 pairs, 32 x 32).
+    // Mip 0 pixels of this component (fp16 pairs, 32 x 32), to pix.
     for (int p = int(tid); p < 512; p += 256) {
       int ly = p / 16, lx = (p - ly * 16) * 2;
-      float v0 = 0.0, v1 = 0.0;
-      if (ly < rh) {
-        if (lx < rw) v0 = SW[(ly + my) * W + lx + mx] * cp.unit;
-        if (lx + 1 < rw) v1 = SW[(ly + my) * W + lx + 1 + mx] * cp.unit;
+      int tx = rx0 - P.ox0 + lx, ty = ry0 - P.oy0 + ly;  // tx even
+      if (ly < rh && lx < rw && tx >= 0 && ty >= 0 && uint(tx) < P.w0 && uint(ty) < P.h0) {
+        float v0 = SW[(ly + my) * W + lx + mx] * cp.unit;
+        float v1 = lx + 1 < rw ? SW[(ly + my) * W + lx + 1 + mx] * cp.unit : 0.0;
+        pix[c * P.pitch0 * P.h0 + uint(ty) * P.pitch0 + uint(tx >> 1)] = pack2(v0, v1);
       }
-      PX[c * 512 + uint(p)] = pack2(v0, v1);
     }
     GroupMemoryBarrierWithGroupSync();
   }
+}
 
-  // The blocks: invocations 0..63 encode mip 0 (8 x 8 blocks), 64..79 mip 1 (4 x 4).
+// The blocks of a row of regions (gid.x, gid.y + gy0): workgroup z = 0 encodes the 8 x 8
+// blocks of mip 0, one per invocation; z = 1 the 4 x 4 blocks of mip 1.  From the pixels
+// fused_region left in pix, so that every invocation encodes (a workgroup of
+// fused_region has 256 invocations for at most 80 blocks).
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void fused_encode(uint3 gid : SV_GroupID, uint3 ltid : SV_GroupThreadID) {
+  uint tid = ltid.x;
+  int rx0  = P.U0 + int(gid.x) * REGION;
+  int ry0  = P.V0 + (int(gid.y) + int(P.gy0)) * REGION;
+  if (rx0 >= P.U1 || ry0 >= P.V1) return;
+  int rx1  = min(rx0 + REGION, P.U1);
+  int ry1  = min(ry0 + REGION, P.V1);
+  int m1x0 = P.R1u0 + (rx0 - P.U0) / 2;
+  int m1x1 = (rx1 == P.U1) ? P.R1u1 : P.R1u0 + (rx0 - P.U0 + REGION) / 2;
+  int m1y0 = P.R1v0 + (ry0 - P.V0) / 2;
+  int m1y1 = (ry1 == P.V1) ? P.R1v1 : P.R1v0 + (ry0 - P.V0 + REGION) / 2;
+  int rw = rx1 - rx0, rh = ry1 - ry0;
+
   if ((P.flags & 2) != 0) {
-    if (tid < 64) {
+    if (gid.z == 0) {
       int tx  = rx0 - P.ox0 + 4 * int(tid % 8);
       int ty  = ry0 - P.oy0 + 4 * int(tid / 8);
       int txe = min(rx1 - P.ox0, int(P.w0));
@@ -386,13 +412,12 @@ void fused_region(uint3 gid : SV_GroupID, uint3 ltid : SV_GroupThreadID) {
       if (tx < txe && ty < tye) {
         BlockPx p;
         for (int i = 0; i < 16; ++i) {
-          int px   = min(tx + (i & 3), txe - 1) + P.ox0 - rx0;  // region-local, edges replicated
-          int py   = min(ty + (i >> 2), tye - 1) + P.oy0 - ry0;
-          int li   = py * REGION + px;
-          float3 v = float3(unpack_at(0, li), 0, 0);
+          int px   = min(tx + (i & 3), txe - 1);  // texture coordinates, edges replicated
+          int py   = min(ty + (i >> 2), tye - 1);
+          float3 v = float3(pix_at(0, 0, px, py), 0, 0);
           if (P.nc > 1) {
-            v.y = unpack_at(512, li);
-            v.z = unpack_at(1024, li);
+            v.y = pix_at(0, 1, px, py);
+            v.z = pix_at(0, 2, px, py);
           }
           float3 rgb = to_rgb(v);
           p.r[i]     = rgb.x;
@@ -405,8 +430,8 @@ void fused_region(uint3 gid : SV_GroupID, uint3 ltid : SV_GroupThreadID) {
         blocks[P.blk0 + 2 * bi]     = blk.x;
         blocks[P.blk0 + 2 * bi + 1] = blk.y;
       }
-    } else if (tid < 80) {
-      uint t  = tid - 64;
+    } else if (tid < 16) {
+      uint t  = tid;
       int tx  = m1x0 - P.ox1 + 4 * int(t % 4);
       int ty  = m1y0 - P.oy1 + 4 * int(t / 4);
       int sxe = min(m1x1 - P.ox1, int(P.w1));
@@ -416,11 +441,10 @@ void fused_region(uint3 gid : SV_GroupID, uint3 ltid : SV_GroupThreadID) {
         for (int i = 0; i < 16; ++i) {
           int x    = min(tx + (i & 3), sxe - 1) + P.ox1;  // absolute, edges replicated
           int y    = min(ty + (i >> 2), sye - 1) + P.oy1;
-          int li   = (y - m1y0) * 16 + (x - m1x0);
           float3 v = float3(0, 0, 0);
           for (uint c = 0; c < P.nc; ++c) {
             CompParams cp = P.comp[c];
-            float val = cp.luma_like != 0 ? unpack_at(PXHALF + c * 128, li) : fetch(cp.llsrc, x, y) * cp.unit * cp.g1;
+            float val = cp.luma_like != 0 ? pix_at(1, c, x - P.ox1, y - P.oy1) : fetch(cp.llsrc, x, y) * cp.unit * cp.g1;
             if (c == 0) v.x = val;
             else if (c == 1) v.y = val;
             else v.z = val;
@@ -441,15 +465,16 @@ void fused_region(uint3 gid : SV_GroupID, uint3 ltid : SV_GroupThreadID) {
   if ((P.flags & 1) == 0) return;
 
   // Debug output: the RGB pixels of mips 0 and 1 (float RGB).
-  for (int idx = int(tid); idx < REGION * REGION; idx += 256) {
+  if (gid.z == 0)
+  for (int idx = int(tid); idx < REGION * REGION; idx += 64) {
     int ly = idx / REGION, lx = idx - ly * REGION;
     int tx = rx0 + lx - P.ox0, ty = ry0 + ly - P.oy0;
     if (lx >= rw || ly >= rh || tx < 0 || ty < 0 || uint(tx) >= P.w0 || uint(ty) >= P.h0) continue;
     float3 v = float3(0, 0, 0);
-    v.x      = unpack_at(0, idx);
+    v.x      = pix_at(0, 0, tx, ty);
     if (P.nc > 1) {
-      v.y = unpack_at(512, idx);
-      v.z = unpack_at(1024, idx);
+      v.y = pix_at(0, 1, tx, ty);
+      v.z = pix_at(0, 2, tx, ty);
     }
     float3 rgb = to_rgb(v);
     uint o     = P.out0 + (uint(ty) * P.w0 + uint(tx)) * 3;
@@ -457,7 +482,8 @@ void fused_region(uint3 gid : SV_GroupID, uint3 ltid : SV_GroupThreadID) {
     outbuf[o + 1] = rgb.y;
     outbuf[o + 2] = rgb.z;
   }
-  for (int idx = int(tid); idx < 256; idx += 256) {
+  if (gid.z == 1)
+  for (int idx = int(tid); idx < 256; idx += 64) {
     int ly = idx / 16, lx = idx - ly * 16;
     int x = m1x0 + lx, y = m1y0 + ly;
     int tx = x - P.ox1, ty = y - P.oy1;
@@ -465,7 +491,7 @@ void fused_region(uint3 gid : SV_GroupID, uint3 ltid : SV_GroupThreadID) {
     float3 v = float3(0, 0, 0);
     for (uint c = 0; c < P.nc; ++c) {
       CompParams cp = P.comp[c];
-      float val     = cp.luma_like != 0 ? unpack_at(PXHALF + c * 128, idx) : fetch(cp.llsrc, x, y) * cp.unit * cp.g1;
+      float val     = cp.luma_like != 0 ? pix_at(1, c, tx, ty) : fetch(cp.llsrc, x, y) * cp.unit * cp.g1;
       if (c == 0) v.x = val;
       else if (c == 1) v.y = val;
       else v.z = val;
