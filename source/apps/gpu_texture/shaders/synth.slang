@@ -39,13 +39,11 @@ static const float kBeta  = -0.052980118572961;
 static const float kGamma = 0.882911075530934;
 static const float kDelta = 0.443506852043971;
 
+// Whole-sample symmetric extension of [i0, i1): reflections instead of a modulo.
 int pse(int i, int i0, int i1) {
-  int n = i1 - i0;
-  if (n <= 1) return i0;
-  int period = 2 * (n - 1);
-  int k      = (i - i0) % period;
-  if (k < 0) k += period;
-  return (k < n) ? i0 + k : i0 + period - k;
+  if (i1 - i0 <= 1) return i0;
+  while (i < i0 || i >= i1) i = i < i0 ? 2 * i0 - i : 2 * (i1 - 1) - i;
+  return i;
 }
 
 float fetch(PlaneDesc b, int x, int y) {
@@ -54,12 +52,13 @@ float fetch(PlaneDesc b, int x, int y) {
 
 // One lifting step over every line: positions p in [1, n - 1) whose absolute index
 // first + p has the given parity.  along_x: lines are rows (stride 1), else columns.
-void lift_step(int nlines, int n, int W, int first, int par, float c, uint mode, bool along_x, uint tid) {
-  for (int idx = int(tid); idx < nlines * n; idx += 256) {
-    int line = idx / n;
-    int p    = idx - line * n;
-    if (p < 1 || p >= n - 1) continue;
-    if (((first + p) & 1) != par) continue;
+// The 16 x 16 invocations take lines by ly and the positions of that parity by lx.
+void lift_step(int nlines, int n, int W, int first, int par, float c, uint mode, bool along_x, uint2 lt) {
+  int p0  = 1 + (((par - (first + 1)) % 2 + 2) % 2);  // first position of that parity
+  int cnt = n - 1 > p0 ? (n - p0) / 2 : 0;            // positions p0, p0 + 2, ... < n - 1
+  for (int line = int(lt.y); line < nlines; line += 16)
+  for (int j = int(lt.x); j < cnt; j += 16) {
+    int p    = p0 + 2 * j;
     int at   = along_x ? line * W + p : p * W + line;
     int step = along_x ? 1 : W;
     float a  = sh[at - step];
@@ -76,16 +75,16 @@ void lift_step(int nlines, int n, int W, int first, int par, float c, uint mode,
   GroupMemoryBarrierWithGroupSync();
 }
 
-void lift_all(int nlines, int n, int W, int first, bool along_x, uint tid) {
+void lift_all(int nlines, int n, int W, int first, bool along_x, uint2 lt) {
   int ev = 0, od = 1;  // parities of the low- and high-pass samples
   if (P.transformation == 0) {
-    lift_step(nlines, n, W, first, ev, kDelta, 0, along_x, tid);
-    lift_step(nlines, n, W, first, od, kGamma, 0, along_x, tid);
-    lift_step(nlines, n, W, first, ev, kBeta, 0, along_x, tid);
-    lift_step(nlines, n, W, first, od, kAlpha, 0, along_x, tid);
+    lift_step(nlines, n, W, first, ev, kDelta, 0, along_x, lt);
+    lift_step(nlines, n, W, first, od, kGamma, 0, along_x, lt);
+    lift_step(nlines, n, W, first, ev, kBeta, 0, along_x, lt);
+    lift_step(nlines, n, W, first, od, kAlpha, 0, along_x, lt);
   } else {
-    lift_step(nlines, n, W, first, ev, 0.0, 1, along_x, tid);
-    lift_step(nlines, n, W, first, od, 0.0, 2, along_x, tid);
+    lift_step(nlines, n, W, first, ev, 0.0, 1, along_x, lt);
+    lift_step(nlines, n, W, first, od, 0.0, 2, along_x, lt);
   }
 }
 
@@ -108,9 +107,9 @@ void synth_level(uint3 gid : SV_GroupID, uint3 ltid : SV_GroupThreadID) {
   int H   = (ty1 - ty0) + 2 * my;
 
   // 2D_INTERLEAVE of the extended tile.
-  for (int idx = int(tid); idx < W * H; idx += 256) {
-    int k  = idx / W;
-    int q  = idx - k * W;
+  for (int k = int(ltid.y); k < H; k += 16)
+  for (int q = int(ltid.x); q < W; q += 16) {
+    int idx = k * W + q;
     int yy = pse(ty0 - my + k, P.v0, P.v1);
     int xx = pse(tx0 - mx + q, P.u0, P.u1);
     float v;
@@ -124,13 +123,13 @@ void synth_level(uint3 gid : SV_GroupID, uint3 ltid : SV_GroupThreadID) {
 
   // HOR_SR, then VER_SR.  A lone sample is halved for 5/3 only (as the library does).
   if (!xs) {
-    lift_all(H, W, W, tx0 - mx, true, tid);
+    lift_all(H, W, W, tx0 - mx, true, ltid.xy);
   } else if ((P.u0 & 1) != 0 && P.transformation == 1) {
     for (int idx = int(tid); idx < W * H; idx += 256) sh[idx] *= 0.5;
     GroupMemoryBarrierWithGroupSync();
   }
   if (!ys) {
-    lift_all(W, H, W, ty0 - my, false, tid);
+    lift_all(W, H, W, ty0 - my, false, ltid.xy);
   } else if ((P.v0 & 1) != 0 && P.transformation == 1) {
     for (int idx = int(tid); idx < W * H; idx += 256) sh[idx] = floor(sh[idx] * 0.5);
     GroupMemoryBarrierWithGroupSync();

@@ -80,13 +80,12 @@ static const float kBeta  = -0.052980118572961;
 static const float kGamma = 0.882911075530934;
 static const float kDelta = 0.443506852043971;
 
+// Whole-sample symmetric extension of [i0, i1): reflections instead of a modulo (the
+// windows reach at most a few samples past the ends; a short extent reflects repeatedly).
 int pse(int i, int i0, int i1) {
-  int n = i1 - i0;
-  if (n <= 1) return i0;
-  int period = 2 * (n - 1);
-  int k      = (i - i0) % period;
-  if (k < 0) k += period;
-  return (k < n) ? i0 + k : i0 + period - k;
+  if (i1 - i0 <= 1) return i0;
+  while (i < i0 || i >= i1) i = i < i0 ? 2 * i0 - i : 2 * (i1 - 1) - i;
+  return i;
 }
 
 float fetch(PlaneDesc b, int x, int y) {
@@ -112,12 +111,14 @@ void ll_range(int u0, int u1, int w0, int w1, out int l0, out int l1) {
   l1 = hi + 1;
 }
 
-void lift_step(int nlines, int n, int W, int first, int par, float c, uint mode, bool along_x, uint tid) {
-  for (int idx = int(tid); idx < nlines * n; idx += 256) {
-    int line = idx / n;
-    int p    = idx - line * n;
-    if (p < 1 || p >= n - 1) continue;
-    if (((first + p) & 1) != par) continue;
+// One lifting step over every line: positions p in [1, n - 1) whose absolute index
+// first + p has parity par.  The 16 x 16 invocations take lines by ly and positions by lx.
+void lift_step(int nlines, int n, int W, int first, int par, float c, uint mode, bool along_x, uint2 lt) {
+  int p0  = 1 + (((par - (first + 1)) % 2 + 2) % 2);  // first position of that parity
+  int cnt = n - 1 > p0 ? (n - p0) / 2 : 0;            // positions p0, p0 + 2, ... < n - 1
+  for (int line = int(lt.y); line < nlines; line += 16)
+  for (int j = int(lt.x); j < cnt; j += 16) {
+    int p    = p0 + 2 * j;
     int at   = along_x ? line * W + p : p * W + line;
     int step = along_x ? 1 : W;
     float a  = SW[at - step];
@@ -134,15 +135,15 @@ void lift_step(int nlines, int n, int W, int first, int par, float c, uint mode,
   GroupMemoryBarrierWithGroupSync();
 }
 
-void lift_all(int nlines, int n, int W, int first, bool along_x, uint tid) {
+void lift_all(int nlines, int n, int W, int first, bool along_x, uint2 lt) {
   if (P.transformation == 0) {
-    lift_step(nlines, n, W, first, 0, kDelta, 0, along_x, tid);
-    lift_step(nlines, n, W, first, 1, kGamma, 0, along_x, tid);
-    lift_step(nlines, n, W, first, 0, kBeta, 0, along_x, tid);
-    lift_step(nlines, n, W, first, 1, kAlpha, 0, along_x, tid);
+    lift_step(nlines, n, W, first, 0, kDelta, 0, along_x, lt);
+    lift_step(nlines, n, W, first, 1, kGamma, 0, along_x, lt);
+    lift_step(nlines, n, W, first, 0, kBeta, 0, along_x, lt);
+    lift_step(nlines, n, W, first, 1, kAlpha, 0, along_x, lt);
   } else {
-    lift_step(nlines, n, W, first, 0, 0.0, 1, along_x, tid);
-    lift_step(nlines, n, W, first, 1, 0.0, 2, along_x, tid);
+    lift_step(nlines, n, W, first, 0, 0.0, 1, along_x, lt);
+    lift_step(nlines, n, W, first, 1, 0.0, 2, along_x, lt);
   }
 }
 
@@ -155,19 +156,20 @@ struct Window {
 // SW[0 ...] (extended: (wx1 - wx0 + 2 mx) wide, my rows above).  The LL source is the
 // window in SW[W1BASE ...] when ll_shared, else the plane ll.
 void synth(int u0, int u1, int v0, int v1, int wx0, int wx1, int wy0, int wy1, bool ll_shared, Window lw,
-           PlaneDesc ll, PlaneDesc hl, PlaneDesc lh, PlaneDesc hh, uint tid, out int W, out int mx,
+           PlaneDesc ll, PlaneDesc hl, PlaneDesc lh, PlaneDesc hh, uint2 lt, out int W, out int mx,
            out int my) {
+  uint tid = lt.y * 16 + lt.x;
   bool xs = (u1 - u0) == 1;
   bool ys = (v1 - v0) == 1;
   mx      = xs ? 0 : margin();
   my      = ys ? 0 : margin();
   W       = (wx1 - wx0) + 2 * mx;
   int H   = (wy1 - wy0) + 2 * my;
-  for (int idx = int(tid); idx < W * H; idx += 256) {
-    int k  = idx / W;
-    int q  = idx - k * W;
-    int yy = pse(wy0 - my + k, v0, v1);
-    int xx = pse(wx0 - mx + q, u0, u1);
+  for (int k = int(lt.y); k < H; k += 16)
+  for (int q = int(lt.x); q < W; q += 16) {
+    int idx = k * W + q;
+    int yy  = pse(wy0 - my + k, v0, v1);
+    int xx  = pse(wx0 - mx + q, u0, u1);
     int bx = xx >> 1, by = yy >> 1;
     float v;
     if ((yy & 1) == 0) {
@@ -182,13 +184,13 @@ void synth(int u0, int u1, int v0, int v1, int wx0, int wx1, int wy0, int wy1, b
   }
   GroupMemoryBarrierWithGroupSync();
   if (!xs) {
-    lift_all(H, W, W, wx0 - mx, true, tid);
+    lift_all(H, W, W, wx0 - mx, true, lt);
   } else if ((u0 & 1) != 0 && P.transformation == 1) {
     for (int idx = int(tid); idx < W * H; idx += 256) SW[idx] *= 0.5;
     GroupMemoryBarrierWithGroupSync();
   }
   if (!ys) {
-    lift_all(W, H, W, wy0 - my, false, tid);
+    lift_all(W, H, W, wy0 - my, false, lt);
   } else if ((v0 & 1) != 0 && P.transformation == 1) {
     for (int idx = int(tid); idx < W * H; idx += 256) SW[idx] = floor(SW[idx] * 0.5);
     GroupMemoryBarrierWithGroupSync();
@@ -334,7 +336,7 @@ void fused_region(uint3 gid : SV_GroupID, uint3 ltid : SV_GroupThreadID) {
       ly0 = min(ly0, m1y0);
       ly1 = max(ly1, m1y1);
       synth(P.R1u0, P.R1u1, P.R1v0, P.R1v1, lx0, lx1, ly0, ly1, false, none, cp.llsrc, cp.b1[0], cp.b1[1],
-            cp.b1[2], tid, W, mx, my);
+            cp.b1[2], ltid.xy, W, mx, my);
       Window lw = {lx0, ly0, lx1 - lx0};
       for (int idx = int(tid); idx < (lx1 - lx0) * (ly1 - ly0); idx += 256) {
         int k = idx / lw.w;
@@ -355,11 +357,11 @@ void fused_region(uint3 gid : SV_GroupID, uint3 ltid : SV_GroupThreadID) {
       }
       // Level nl from the half-resolution window.
       synth(P.U0, P.U1, P.V0, P.V1, rx0, rx1, ry0, ry1, true, lw, cp.llsrc, cp.b0[0], cp.b0[1], cp.b0[2],
-            tid, W, mx, my);
+            ltid.xy, W, mx, my);
     } else {
       // Chroma: level nl from the full LL plane of resolution nl - 1.
       synth(P.U0, P.U1, P.V0, P.V1, rx0, rx1, ry0, ry1, false, none, cp.llsrc, cp.b0[0], cp.b0[1], cp.b0[2],
-            tid, W, mx, my);
+            ltid.xy, W, mx, my);
     }
     // Mip 0 pixels of this component (fp16 pairs, 32 x 32).
     for (int p = int(tid); p < 512; p += 256) {
