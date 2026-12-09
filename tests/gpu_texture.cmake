@@ -115,3 +115,25 @@ foreach(_bp IN LISTS _GT_BACKENDS)
                      -o ${CMAKE_CURRENT_BINARY_DIR}/gputex_${_pfx}_end_to_end_bc1.ktx)
     set_tests_properties(gputex_${_pfx}_end_to_end_bc1 PROPERTIES LABELS gpu)
 endforeach()
+
+# The Node.js addon (OPENHTJ2K_GPUTEX_NODE): the same blocks as the tool for HT streams the
+# encoder makes (lossy, lossless, tiled, odd sizes), BC1 and ETC2, reduce 0 and 1; also
+# concurrent encodes, options and errors.  On the CPU pipeline, and on each GPU backend
+# built in (labelled gpu: it needs a device).
+if(TARGET open_htj2k_gputex_node AND OPENHTJ2K_NODE_EXE)
+  add_test(NAME gputex_node_cpu
+           COMMAND ${OPENHTJ2K_NODE_EXE} ${CMAKE_CURRENT_SOURCE_DIR}/source/apps/gpu_texture/node/test/test.js
+                   $<TARGET_FILE:open_htj2k_gputex> $<TARGET_FILE:open_htj2k_enc> cpu)
+  set_tests_properties(gputex_node_cpu PROPERTIES
+                       ENVIRONMENT "OPENHTJ2K_GPUTEX_ADDON=$<TARGET_FILE:open_htj2k_gputex_node>")
+  foreach(_be vulkan webgpu)
+    string(TOUPPER "${_be}" _BE)
+    if(OPENHTJ2K_GPUTEX_${_BE})
+      add_test(NAME gputex_node_${_be}
+               COMMAND ${OPENHTJ2K_NODE_EXE} ${CMAKE_CURRENT_SOURCE_DIR}/source/apps/gpu_texture/node/test/test.js
+                       $<TARGET_FILE:open_htj2k_gputex> $<TARGET_FILE:open_htj2k_enc> ${_be})
+      set_tests_properties(gputex_node_${_be} PROPERTIES LABELS gpu
+                           ENVIRONMENT "OPENHTJ2K_GPUTEX_ADDON=$<TARGET_FILE:open_htj2k_gputex_node>")
+    endif()
+  endforeach()
+endif()

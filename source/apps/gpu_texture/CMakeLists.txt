@@ -1,12 +1,19 @@
 cmake_policy(SET CMP0076 NEW)
-target_sources(open_htj2k_gputex
-    PRIVATE
-        main_gputex.cpp
-        wavelet_synth.cpp
-        block_codecs.cpp
-        texture_pipeline.cpp
-        texture_io.cpp
-)
+# The pipeline is built into every target in OPENHTJ2K_GPUTEX_TARGETS: the open_htj2k_gputex
+# tool and, with OPENHTJ2K_GPUTEX_NODE, the Node.js addon (node/, gputex_node.cpp).
+target_sources(open_htj2k_gputex PRIVATE main_gputex.cpp)
+if(TARGET open_htj2k_gputex_node)
+  target_sources(open_htj2k_gputex_node PRIVATE node/gputex_node.cpp)
+endif()
+foreach(_t IN LISTS OPENHTJ2K_GPUTEX_TARGETS)
+  target_sources(${_t}
+      PRIVATE
+          wavelet_synth.cpp
+          block_codecs.cpp
+          texture_pipeline.cpp
+          texture_io.cpp
+  )
+endforeach()
 
 # GPU backends (EXPERIMENTAL).  Kernels are written in Slang (shaders/*.slang) and compiled
 # at build time to SPIR-V (embedded, run by the Vulkan backend), WGSL (embedded, run by the
@@ -61,13 +68,15 @@ if(OPENHTJ2K_GPUTEX_VULKAN OR OPENHTJ2K_GPUTEX_WEBGPU)
       VERBATIM)
   # The target is defined in the parent directory: generate through a target of this one.
   add_custom_target(open_htj2k_gputex_kernels DEPENDS "${_gen}")
-  add_dependencies(open_htj2k_gputex open_htj2k_gputex_kernels)
   set_source_files_properties("${_gen}" TARGET_DIRECTORY open_htj2k_gputex PROPERTIES GENERATED TRUE)
-  target_sources(open_htj2k_gputex PRIVATE gpu/gpu_backends.cpp gpu/gpu_tile.cpp gpu/gpu_htdec.cpp
-                                           gpu/gpu_fused.cpp "${_gen}")
-  target_include_directories(open_htj2k_gputex PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/gpu")
-  target_compile_definitions(open_htj2k_gputex PRIVATE GPUTEX_GPU=1)
-  target_link_libraries(open_htj2k_gputex PRIVATE ${CMAKE_DL_LIBS})
+  foreach(_t IN LISTS OPENHTJ2K_GPUTEX_TARGETS)
+    add_dependencies(${_t} open_htj2k_gputex_kernels)
+    target_sources(${_t} PRIVATE gpu/gpu_backends.cpp gpu/gpu_tile.cpp gpu/gpu_htdec.cpp gpu/gpu_fused.cpp
+                                 "${_gen}")
+    target_include_directories(${_t} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/gpu")
+    target_compile_definitions(${_t} PRIVATE GPUTEX_GPU=1)
+    target_link_libraries(${_t} PRIVATE ${CMAKE_DL_LIBS})
+  endforeach()
 
   if(OPENHTJ2K_GPUTEX_VULKAN)
     set(OPENHTJ2K_VULKAN_INCLUDE_DIR "" CACHE PATH "Directory holding vulkan/vulkan.h (default: searched)")
@@ -83,10 +92,12 @@ if(OPENHTJ2K_GPUTEX_VULKAN OR OPENHTJ2K_GPUTEX_WEBGPU)
     if(NOT EXISTS "${OPENHTJ2K_VULKAN_INCLUDE_DIR}/vulkan/vulkan.h")
       message(FATAL_ERROR "OPENHTJ2K_GPUTEX_VULKAN needs the Vulkan headers: set OPENHTJ2K_VULKAN_INCLUDE_DIR")
     endif()
-    target_sources(open_htj2k_gputex PRIVATE gpu/vk_device.cpp)
+    foreach(_t IN LISTS OPENHTJ2K_GPUTEX_TARGETS)
+      target_sources(${_t} PRIVATE gpu/vk_device.cpp)
+      target_compile_definitions(${_t} PRIVATE GPUTEX_HAVE_VULKAN=1)
+    endforeach()
     set_source_files_properties(gpu/vk_device.cpp TARGET_DIRECTORY open_htj2k_gputex PROPERTIES
                                 INCLUDE_DIRECTORIES "${OPENHTJ2K_VULKAN_INCLUDE_DIR}")
-    target_compile_definitions(open_htj2k_gputex PRIVATE GPUTEX_HAVE_VULKAN=1)
   endif()
 
   if(OPENHTJ2K_GPUTEX_WEBGPU)
@@ -101,10 +112,12 @@ if(OPENHTJ2K_GPUTEX_VULKAN OR OPENHTJ2K_GPUTEX_WEBGPU)
     if(NOT EXISTS "${_dawn_lib}")
       set(_dawn_lib "${OPENHTJ2K_DAWN_DIR}/lib/libdawn.so")
     endif()
-    target_sources(open_htj2k_gputex PRIVATE gpu/wgpu_device.cpp)
+    foreach(_t IN LISTS OPENHTJ2K_GPUTEX_TARGETS)
+      target_sources(${_t} PRIVATE gpu/wgpu_device.cpp)
+      target_compile_definitions(${_t} PRIVATE GPUTEX_HAVE_WEBGPU=1)
+    endforeach()
     set_source_files_properties(gpu/wgpu_device.cpp TARGET_DIRECTORY open_htj2k_gputex PROPERTIES
                                 INCLUDE_DIRECTORIES "${OPENHTJ2K_DAWN_DIR}/include"
                                 COMPILE_DEFINITIONS "GPUTEX_DAWN_LIBRARY=\"${_dawn_lib}\"")
-    target_compile_definitions(open_htj2k_gputex PRIVATE GPUTEX_HAVE_WEBGPU=1)
   endif()
 endif()

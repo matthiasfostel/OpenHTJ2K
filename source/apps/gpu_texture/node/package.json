@@ -1,0 +1,9 @@
+{
+  "name": "open-htj2k-gputex",
+  "version": "0.30.0",
+  "description": "JPEG 2000 / HTJ2K to BC1 or ETC2 GPU textures (OpenHTJ2K's GPU texture pipeline), for Node.js",
+  "main": "index.js",
+  "types": "index.d.ts",
+  "license": "BSD-3-Clause",
+  "engines": { "node": ">=16" }
+}
