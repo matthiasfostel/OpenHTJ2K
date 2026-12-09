@@ -85,6 +85,30 @@ open_htj2k_gputex -i in.j2c -verify      # synthesis vs the library's decode
 encoder, and prints PSNR for mip 0 and for mips 1–4 against the library's `-reduce k`
 decode. `-h` lists the encoder switches used for the measurements below.
 
+## Node.js addon
+
+`-DOPENHTJ2K_GPUTEX_NODE=ON` also builds `bin/open_htj2k_gputex_node.node`, a Node-API 8 addon
+(Node 16 and later, Electron, NW.js) with the same pipeline and GPU backends as the tool. It
+takes a codestream in memory and returns the blocks of every mip, for an upload through another
+API (WebGL's `compressedTexImage2D`, WebGPU, an engine). The texture this device would have
+filled is skipped there (`PipelineOptions::upload_texture = false`).
+
+```js
+const { Encoder, info } = require('./source/apps/gpu_texture/node');   // finds build/bin, or $OPENHTJ2K_GPUTEX_ADDON
+const enc = new Encoder({ format: 'bc1', backend: 'auto' });   // 'auto': first GPU backend, else the CPU
+const tex = await enc.encode(codestreamBytes, { reduce: 0 });
+// tex.width, tex.height, tex.format, tex.gpu, tex.ms, tex.mips[k] = { width, height, data: Buffer }
+enc.close();
+```
+
+An `Encoder` opens one device (`enc.device`; null on the CPU, with the reason in
+`enc.deviceError`). Encodes run on the libuv thread pool; on one device they take turns, on the
+CPU several run at once (`UV_THREADPOOL_SIZE`). The node is built position-independent, with
+the library beside it (`$ORIGIN` run path). CTest `gputex_node_cpu` (and `gputex_node_vulkan` /
+`gputex_node_webgpu`, labelled `gpu`) checks that the addon's blocks equal the tool's KTX for
+lossy, lossless, tiled and odd-sized HT streams, BC1 and ETC2, at reduce 0 and 1, plus
+concurrent encodes, options and errors.
+
 ## Verification
 
 - **Synthesis:** `-verify` matches the library's decode on all 70 conformance codestreams

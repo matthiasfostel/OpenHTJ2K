@@ -623,7 +623,7 @@ TextureResult run_gpu_pipeline(const std::vector<uint8_t> &codestream, const Pip
 
   // The texture itself: blocks are copied from a buffer into the image, mip by mip.
   const BlockFormat bf = opt.format == TexFormat::BC1 ? BlockFormat::BC1_RGB : BlockFormat::ETC2_RGB8;
-  if (dev.supports(bf)) {
+  if (opt.upload_texture && dev.supports(bf)) {
     // Straight from the GPU buffer the blocks were encoded into.
     const TextureId tex =
         dev.create_texture(bf, res.width, res.height, static_cast<uint32_t>(res.mips.size()));

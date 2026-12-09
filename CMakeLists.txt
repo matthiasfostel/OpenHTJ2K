@@ -20,6 +20,13 @@ else()
 endif()
 enable_language(CXX)
 
+# Node.js addon for the GPU texture pipeline (open_htj2k_gputex_node.node): a loadable
+# module, so the library and the pipeline are built position-independent.
+option(OPENHTJ2K_GPUTEX_NODE "Build the GPU texture pipeline's Node.js addon (needs the Node headers)" OFF)
+if(OPENHTJ2K_GPUTEX_NODE)
+  set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+endif()
+
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
@@ -433,9 +440,35 @@ if(OPENHTJ2K_BUILD_APPS)
   # Estimates the Qfactor used at encode time from a J2C codestream's QCD/QCC.
   # GPU texture pipeline (EXPERIMENTAL): JPEG 2000 -> BC1 / ETC2 from the wavelet domain
   add_executable(open_htj2k_gputex)
-  target_include_directories(open_htj2k_gputex PUBLIC source/core/interface)
+  set(OPENHTJ2K_GPUTEX_TARGETS open_htj2k_gputex)
+  if(OPENHTJ2K_GPUTEX_NODE AND NOT EMSCRIPTEN)
+    find_program(OPENHTJ2K_NODE_EXE node)
+    if(NOT OPENHTJ2K_NODE_INCLUDE_DIR)
+      if(NOT OPENHTJ2K_NODE_EXE)
+        message(FATAL_ERROR "node not found: set OPENHTJ2K_NODE_INCLUDE_DIR to the Node headers")
+      endif()
+      execute_process(COMMAND ${OPENHTJ2K_NODE_EXE} -p "require('path').join(process.execPath, '..', '..', 'include', 'node')"
+                      OUTPUT_VARIABLE OPENHTJ2K_NODE_INCLUDE_DIR OUTPUT_STRIP_TRAILING_WHITESPACE)
+    endif()
+    if(NOT EXISTS "${OPENHTJ2K_NODE_INCLUDE_DIR}/node_api.h")
+      message(FATAL_ERROR "node_api.h not found in '${OPENHTJ2K_NODE_INCLUDE_DIR}': set OPENHTJ2K_NODE_INCLUDE_DIR")
+    endif()
+    add_library(open_htj2k_gputex_node MODULE)
+    target_include_directories(open_htj2k_gputex_node PRIVATE ${OPENHTJ2K_NODE_INCLUDE_DIR})
+    target_compile_definitions(open_htj2k_gputex_node PRIVATE NAPI_VERSION=8 NODE_GYP_MODULE_NAME=open_htj2k_gputex_node)
+    # Node resolves the napi_* symbols when it loads the module.
+    if(APPLE)
+      target_link_options(open_htj2k_gputex_node PRIVATE -undefined dynamic_lookup)
+    endif()
+    set_target_properties(open_htj2k_gputex_node PROPERTIES PREFIX "" SUFFIX ".node" BUILD_RPATH "$ORIGIN"
+                                                            INSTALL_RPATH "$ORIGIN")
+    list(APPEND OPENHTJ2K_GPUTEX_TARGETS open_htj2k_gputex_node)
+  endif()
+  foreach(_t IN LISTS OPENHTJ2K_GPUTEX_TARGETS)
+    target_include_directories(${_t} PUBLIC source/core/interface)
+    target_link_libraries(${_t} PUBLIC open_htj2k PRIVATE openhtj2k_internal)
+  endforeach()
   add_subdirectory(source/apps/gpu_texture)
-  target_link_libraries(open_htj2k_gputex PUBLIC open_htj2k PRIVATE openhtj2k_internal)
 
   add_executable(estimate_qfactor)
   add_subdirectory(source/apps/estimate_qfactor)

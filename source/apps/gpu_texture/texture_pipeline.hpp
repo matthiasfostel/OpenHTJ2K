@@ -56,6 +56,10 @@ struct PipelineOptions {
   // and run the texture regions in batches of at least this many rows of 32x32 regions.
   uint32_t strip_rows   = 512;
   uint32_t region_batch = 16;
+  // GPU path: also fill a texture on this device from the encoded blocks (where the device
+  // samples the format).  The blocks are read back either way; a caller that hands them to
+  // another API (WebGL, the Node addon) turns this off.
+  bool upload_texture = true;
 };
 
 // A float RGB image (0..255), for the small coarse mips.

@@ -1,0 +1,60 @@
+/** Block-compressed texture format: BC1 (desktop GPUs, S3TC) or ETC2 RGB8 (mobile, GLES 3). */
+export type TextureFormat = 'bc1' | 'etc2';
+
+export interface EncoderOptions {
+  /** Default 'bc1'. */
+  format?: TextureFormat;
+  /**
+   * 'auto' (default): the first GPU backend built in, else the CPU reference pipeline.
+   * 'vulkan' / 'webgpu': that backend, or the constructor throws. 'cpu': no GPU.
+   */
+  backend?: 'auto' | 'cpu' | 'vulkan' | 'webgpu';
+  /** Threads for the library's code-block decoding, per encode; 0 = all. Default 1. */
+  threads?: number;
+  /** Mips 1 and smaller. Default true. */
+  mips?: boolean;
+}
+
+export interface EncodeOptions {
+  /** Resolution levels to drop first (each halves the size). Default 0. */
+  reduce?: number;
+}
+
+export interface MipLevel {
+  width: number;
+  height: number;
+  /** 8 bytes per 4x4 block, row-major (ceil(width / 4) x ceil(height / 4) blocks). */
+  data: Buffer;
+}
+
+export interface EncodedTexture {
+  width: number;
+  height: number;
+  format: TextureFormat;
+  /** Mip 0 first. */
+  mips: MipLevel[];
+  /** Encoded on the GPU. */
+  gpu: boolean;
+  /** Time on the worker thread, including the wait for the device. */
+  ms: number;
+}
+
+export class Encoder {
+  constructor(options?: EncoderOptions);
+  /** The GPU device in use, or null for the CPU pipeline. */
+  readonly device: string | null;
+  /** With backend 'auto' and no device: why. */
+  readonly deviceError: string;
+  readonly format: TextureFormat;
+  /**
+   * Encodes on the libuv thread pool. Encodes take turns on the GPU device; on the CPU
+   * several run at once (UV_THREADPOOL_SIZE). Supported input: 1 or 3 components (a
+   * 4th, alpha, is ignored), not subsampled, at least 2 decomposition levels after
+   * `reduce`, tiles starting on multiples of 8 pixels.
+   */
+  encode(codestream: Uint8Array, options?: EncodeOptions): Promise<EncodedTexture>;
+  /** No more encodes; the device is released once the running ones finish. */
+  close(): void;
+}
+
+export function info(): { version: string; backends: string[] };
