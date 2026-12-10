@@ -8,7 +8,10 @@
 //                      (one invocation per sample)
 //   coarse_downsample  2 x 2 box filter, mip k - 1 -> mip k (one invocation per pixel)
 //   coarse_encode      a mip's RGB image -> BC1 / ETC2 blocks, without wavelet hints
-//                      (one invocation per block)
+//                      (one invocation per block); coarse_encode_bc1.slang and
+//                      coarse_encode_etc2.slang compile it with one encoder each
+//                      (coarse_encode_bc1, coarse_encode_etc2): with both, the ETC2 path
+//                      paid the registers of the unrolled BC1 encoder
 // Images are float RGB (0..255) in the images buffer; they are 1/16 of the pixels and less.
 
 import bc1;
@@ -107,11 +110,22 @@ void coarse_downsample(uint3 id : SV_DispatchThreadID) {
   images[o + 2] = acc.z * 0.25;
 }
 
+#if defined(ENC_BC1)
+  #define COARSE_ENTRY coarse_encode_bc1
+#elif defined(ENC_ETC2)
+  #define COARSE_ENTRY coarse_encode_etc2
+#else
+  #define COARSE_ENTRY coarse_encode
+#endif
+
 [shader("compute")]
 [numthreads(8, 8, 1)]
-void coarse_encode(uint3 id : SV_DispatchThreadID) {
+void COARSE_ENTRY(uint3 id : SV_DispatchThreadID) {
   if (id.x >= P.bw || id.y >= P.bh) return;
   BlockPx p;
+  // Unrolled: the pixel arrays indexed by constants stay in registers (a loop index sends
+  // them to scratch memory).
+  [ForceUnroll]
   for (int i = 0; i < 16; ++i) {
     uint x   = min(id.x * 4 + uint(i & 3), P.src_w - 1);
     uint y   = min(id.y * 4 + uint(i >> 2), P.src_h - 1);
@@ -121,14 +135,17 @@ void coarse_encode(uint3 id : SV_DispatchThreadID) {
     p.b[i]   = images[s + 2];
     p.y[i]   = 0.299 * p.r[i] + 0.587 * p.g[i] + 0.114 * p.b[i];
   }
-  bool ref = (P.flags & 4) != 0;
-  uint2 blk;
+  bool ref  = (P.flags & 4) != 0;
+  uint2 blk = uint2(0, 0);
+#if !defined(ENC_BC1)
   if ((P.flags & 8) != 0)
     blk = ref ? etc2_encode_reference(p)
               : etc2_encode_guided(p, false, false, 0.0, 0.0, 0.0, (P.flags & 32) != 0, (P.flags & 64) != 0,
                                    P.planar_energy);
-  else
-    blk = ref ? bc1_encode_reference(p) : bc1_encode_guided(p, int(P.refine), false);
+#endif
+#if !defined(ENC_ETC2)
+  if ((P.flags & 8) == 0) blk = ref ? bc1_encode_reference(p) : bc1_encode_guided(p, int(P.refine), false);
+#endif
   uint bi                     = id.y * P.bw + id.x;
   blocks[P.blk_off + 2 * bi]     = blk.x;
   blocks[P.blk_off + 2 * bi + 1] = blk.y;

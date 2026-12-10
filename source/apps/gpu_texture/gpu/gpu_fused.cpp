@@ -90,7 +90,8 @@ FusedPass::FusedPass(Device &dev, const Options &opt) : dev_(dev), opt_(opt), ti
   const std::vector<BindingKind> &cl = fl;
   gather_                            = dev_.create_pipeline(kernel_coarse_gather(), cl);
   downsample_                        = dev_.create_pipeline(kernel_coarse_downsample(), cl);
-  encode_                            = dev_.create_pipeline(kernel_coarse_encode(), cl);
+  encode_                            = dev_.create_pipeline(
+      opt_.format == TexFormat::ETC2 ? kernel_coarse_encode_etc2() : kernel_coarse_encode_bc1(), cl);
   cparams_ = dev_.create_buffer(dev_.uniform_alignment() * kCoarseSlots, BufferKind::Uniform);
 }
 
