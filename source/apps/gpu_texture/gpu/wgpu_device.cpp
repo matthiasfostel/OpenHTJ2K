@@ -229,6 +229,15 @@ class WebGpuDevice final : public Device {
     WGPUDawnTogglesDescriptor toggles          = WGPU_DAWN_TOGGLES_DESCRIPTOR_INIT;
     toggles.disabledToggleCount                = 1;
     toggles.disabledToggles                    = no_quantization;
+    // GPUTEX_WGPU_NO_ROBUSTNESS=1 (experiment): no bounds checks on buffer accesses, which
+    // WebGPU otherwise adds to every kernel (a browser cannot turn them off).
+    static const char *const no_robustness[] = {"allow_unsafe_apis", "disable_robustness"};
+    const char *nr                           = std::getenv("GPUTEX_WGPU_NO_ROBUSTNESS");
+    if (nr != nullptr && *nr != 0 && *nr != '0') {
+      toggles.enabledToggleCount = 2;
+      toggles.enabledToggles     = no_robustness;
+      name_ += " [no robustness]";
+    }
     WGPUDeviceDescriptor dd                 = WGPU_DEVICE_DESCRIPTOR_INIT;
     dd.nextInChain                          = &toggles.chain;
     dd.label                                = sv("open_htj2k_gputex");
