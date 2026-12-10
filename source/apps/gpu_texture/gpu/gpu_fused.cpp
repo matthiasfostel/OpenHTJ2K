@@ -230,7 +230,10 @@ void FusedPass::tile(const open_htj2k::subband_tile &t, uint16_t nc, bool ycc) {
     // Batches of at least region_batch rows of regions (except the tile's last): a
     // dispatch of a few rows leaves most of a large GPU idle for its last wave.
     const uint32_t want = std::max<uint32_t>(1, opt_.region_batch);
-    if (gy > next_gy_ && (gy - next_gy_ >= want || gy == gy_count_ || t.last)) {
+    // In the tile's last strip_rows rows, which the library cuts into smaller strips
+    // (strip_tail), whatever is ready: less is left for after the last strip.
+    const bool tail = opt_.tail_rows > 0 && gy_count_ - gy < opt_.tail_rows;
+    if (gy > next_gy_ && (gy - next_gy_ >= want || gy == gy_count_ || t.last || tail)) {
       dispatch_regions(next_gy_, gy - next_gy_);
       next_gy_ = gy;
     }
@@ -677,6 +680,7 @@ TextureResult run_gpu_pipeline(const std::vector<uint8_t> &codestream, const Pip
   fo.enc            = opt.enc;
   fo.gpu_decode     = gpu_block_decode(opt);
   fo.region_batch   = opt.region_batch;
+  fo.tail_rows      = opt.strip_rows > 0 && opt.strip_tail > 0 ? (opt.strip_rows + 31) / 32 : 0;
   FusedPass pass(dev, fo);
   res.stats.t_setup_ms = ms_since(t_start);
 
@@ -701,6 +705,7 @@ TextureResult run_gpu_pipeline(const std::vector<uint8_t> &codestream, const Pip
   // levels and the chroma finest level), then the rest top to bottom, so that the GPU
   // works on the regions of one strip while the library decodes the next.
   so.strip_rows  = opt.strip_rows;
+  so.strip_tail  = opt.strip_tail;
   so.strip_halo  = 8;  // what region_ready() asks of the finest two levels
   so.strip_plane = [&](uint16_t c, uint8_t r) {
     const bool luma_like = !ycc || c == 0;

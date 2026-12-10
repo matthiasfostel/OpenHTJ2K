@@ -337,6 +337,25 @@ void decode_tile_subbands(j2k_tile &tile, j2k_main_header &hdr, uint16_t tile_id
       stc.image_y1 = at_res(siz.y, Rsiz.y);
     }
     const uint8_t ROIshift = tc->get_ROIshift();
+    // The strips' ends, in rows of the finest resolution from the tile's top (strip_tail):
+    // strip_rows from the top, then the last strip_rows rows halving down to strip_tail.
+    std::vector<uint64_t> strip_ends;
+    if (strips && options.strip_tail > 0 && options.strip_tail < options.strip_rows) {
+      j2k_resolution *fin = tc->access_resolution(nl);
+      const uint64_t H    = fin->get_pos1().y - fin->get_pos0().y;
+      std::vector<uint64_t> tail;  // sizes, bottom up
+      uint64_t sum = 0;
+      for (uint64_t s = options.strip_tail; sum < options.strip_rows && sum < H;) {
+        const uint64_t n = std::min<uint64_t>({s, options.strip_rows - sum, H - sum});
+        tail.push_back(n);
+        sum += n;
+        if (tail.size() > 1) s *= 2;  // tail, tail, 2 tail, 4 tail, ...
+      }
+      for (uint64_t e = options.strip_rows; e < H - sum; e += options.strip_rows) strip_ends.push_back(e);
+      if (H > sum) strip_ends.push_back(H - sum);
+      uint64_t e = H - sum;
+      for (size_t i = tail.size(); i-- > 0;) strip_ends.push_back(e += tail[i]);
+    }
 
     for (uint8_t r = 0; r <= nl; ++r) {
       j2k_resolution *res = tc->access_resolution(r);
@@ -413,7 +432,13 @@ void decode_tile_subbands(j2k_tile &tile, j2k_main_header &hdr, uint16_t tile_id
               const uint32_t rel = by0 - pl.y0;
               const uint32_t up  = rel > options.strip_halo ? rel - options.strip_halo : 0U;
               const uint64_t row = static_cast<uint64_t>(up) << row_shift;
-              step               = 1 + static_cast<uint32_t>(row / options.strip_rows);
+              if (strip_ends.empty()) {
+                step = 1 + static_cast<uint32_t>(row / options.strip_rows);
+              } else {
+                const auto it = std::upper_bound(strip_ends.begin(), strip_ends.end(), row);
+                step          = 1 + static_cast<uint32_t>(std::min<size_t>(
+                                  static_cast<size_t>(it - strip_ends.begin()), strip_ends.size() - 1));
+              }
               num_steps          = std::max(num_steps, step + 1);
             }
             if (options.defer_ht && ROIshift == 0 && (block->Cmodes & HT)) {

@@ -165,6 +165,10 @@ struct subband_options {
   // left out.  The code-blocks are decoded in step order without a pause between steps:
   // the thread pool goes on with the next step while the sink runs.
   uint32_t strip_rows = 0;
+  // With strip_tail > 0, the last strip_rows rows of a tile go in smaller strips, halving
+  // toward the bottom down to strip_tail rows (e.g. 512 and 64: ..., 512, 256, 128, 64, 64),
+  // so that less work is left for the caller after the library's last step.
+  uint32_t strip_tail = 0;
   std::function<bool(uint16_t, uint8_t)> strip_plane;
   // How far the caller reads below the rows it produces, in subband rows (a synthesis
   // filter's reach): a code-block goes into the strip that first needs it, so that the

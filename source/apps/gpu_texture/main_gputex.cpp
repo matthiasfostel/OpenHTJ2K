@@ -79,7 +79,9 @@ void usage(const char *prog) {
       "  -strip_rows N           with -gpu: hand the finest levels to the GPU in strips of N rows while\n"
       "                          the rest decodes (default 512; 0: the whole tile at once)\n"
       "  -region_batch N         with strips: run the texture regions in batches of at least N rows of\n"
-      "                          32x32 regions (default 16)\n",
+      "                          32x32 regions (default 16)\n"
+      "  -strip_tail N           with strips: the last strip_rows rows in strips halving down to N rows,\n"
+      "                          their regions run as they are ready (default 0: off)\n",
       prog, prog);
 }
 
@@ -729,6 +731,8 @@ int main(int argc, char *argv[]) {
       bench_runs = std::max(1, std::stoi(next()));
     else if (a == "-region_batch")
       opt.region_batch = static_cast<uint32_t>(std::stoul(next()));
+    else if (a == "-strip_tail")
+      opt.strip_tail = static_cast<uint32_t>(std::stoul(next()));
     else if (a == "-strip_rows")
       opt.strip_rows = static_cast<uint32_t>(std::stoul(next()));
     else if (a == "-float_upload")

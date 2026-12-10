@@ -72,6 +72,10 @@ before encoding. Mip 0 and mip 1 exist only per region.
   without stopping between steps, so the sink overlaps the next step's decoding.
   `strip_halo` puts each code-block into the strip that first needs it (its rows minus
   the consumer's filter reach), so the regions of a strip can run right after it.
+  `strip_tail` cuts the tile's last `strip_rows` rows into smaller strips, halving toward
+  the bottom down to that many rows (512 and 64: ..., 512, 256, 128, 64, 64), so that less
+  is left for the caller after the last step. Code-blocks set the granularity: a 64-row
+  code-block of the finest level spans 128 rows of it, so smaller strips merge.
 
 ## Usage
 
@@ -248,7 +252,11 @@ the next strip meanwhile; only the last step waits. On Vulkan, batches in flight
 their own command buffers and fence, later batches start with a barrier, and host writes
 to mapped buffers go through staging copies while work is in flight. Textures are
 byte-identical with and without strips (strips of 4 to 128 rows, both backends, with
-forced staging, Part 1 and HT streams, tiled and odd-sized).
+forced staging, Part 1 and HT streams, tiled and odd-sized). `-strip_tail N` (off by
+default) cuts the last strip into smaller ones and runs their regions as they are ready
+(no minimum batch in the tile's last `strip_rows` rows), to shorten the GPU work left after
+the CPU's last strip; textures are byte-identical with it (strips 16 to 512 rows, tails 1
+to 64, both backends).
 
 **Resizable BAR (opt-in, `GPUTEX_VK_BAR=1`).** Where the host can map all of video memory
 (a heap of 1 GB or more behind a resizable BAR, on a GPU that also has video memory the
