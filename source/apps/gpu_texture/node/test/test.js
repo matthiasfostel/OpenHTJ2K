@@ -107,6 +107,32 @@ async function main() {
     });
   }
 
+  // Kept buffers: some after an encode on a device; released now or after the running
+  // encode; none with bufferPoolMB 0; blocks unchanged after a release.
+  {
+    const cs = fs.readFileSync(streams[0].file);
+    const enc = new Encoder({ backend });
+    const first = await enc.encode(cs);
+    const gpu = backend !== 'cpu';
+    if (gpu && !(enc.unusedBufferBytes > 0)) fail(`no kept buffers after an encode: ${enc.unusedBufferBytes}`);
+    if (!gpu && enc.unusedBufferBytes !== 0) fail(`cpu encoder keeps ${enc.unusedBufferBytes} bytes`);
+    if (enc.releaseUnusedBuffers() !== true) fail('releaseUnusedBuffers with no encode running: not now');
+    if (enc.unusedBufferBytes !== 0) fail(`after releaseUnusedBuffers: ${enc.unusedBufferBytes} bytes kept`);
+    const running = enc.encode(cs);
+    const now = enc.releaseUnusedBuffers();
+    const again = await running;
+    if (!now && enc.unusedBufferBytes !== 0) fail(`release during an encode: ${enc.unusedBufferBytes} bytes kept after it`);
+    checks++;
+    if (again.mips.some((m, j) => Buffer.compare(m.data, first.mips[j].data) !== 0)) fail('blocks differ after releaseUnusedBuffers');
+    enc.close();
+    const none = new Encoder({ backend, bufferPoolMB: 0 });
+    const r0 = await none.encode(cs);
+    checks++;
+    if (none.unusedBufferBytes !== 0) fail(`bufferPoolMB 0 keeps ${none.unusedBufferBytes} bytes`);
+    if (r0.mips.some((m, j) => Buffer.compare(m.data, first.mips[j].data) !== 0)) fail('blocks differ with bufferPoolMB 0');
+    none.close();
+  }
+
   // Mip 0 only
   const solo = await new Encoder({ backend, mips: false }).encode(fs.readFileSync(streams[0].file));
   if (solo.mips.length !== 1) fail(`mips: false gave ${solo.mips.length} mips`);
@@ -135,6 +161,7 @@ async function main() {
   };
   throws('bad format', () => new Encoder({ format: 'bc7' }), /format/);
   throws('bad backend', () => new Encoder({ backend: 'metal' }), /backend/);
+  throws('bad bufferPoolMB', () => new Encoder({ backend, bufferPoolMB: -1 }), /bufferPoolMB/);
   if (!i.backends.includes('vulkan')) throws('missing backend', () => new Encoder({ backend: 'vulkan' }), /vulkan|GPU backend/);
 
   console.log(`gputex node test: ${checks} textures compared, ${failures ? failures + ' failed' : 'all identical to the tool'}`);

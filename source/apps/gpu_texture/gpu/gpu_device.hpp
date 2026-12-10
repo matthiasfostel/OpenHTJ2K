@@ -102,6 +102,18 @@ class BufferPool {
     }
     return out;
   }
+  // A new limit; returns the buffers to free now (the oldest, past it).
+  std::vector<BufferId> set_limit(size_t bytes) {
+    limit_ = bytes;
+    std::vector<BufferId> out;
+    while (bytes_ > limit_ && !kept_.empty()) {
+      out.push_back(kept_.front().id);
+      bytes_ -= kept_.front().cap;
+      kept_.erase(kept_.begin());
+    }
+    return out;
+  }
+  size_t bytes() const { return bytes_; }
   std::vector<BufferId> take_all() {
     std::vector<BufferId> out;
     for (const Kept &k : kept_) out.push_back(k.id);
@@ -164,6 +176,9 @@ class Device {
   virtual BufferId create_buffer(size_t bytes, BufferKind kind)                       = 0;
   virtual void destroy_buffer(BufferId b)                                             = 0;
   virtual void release_unused_buffers() {}
+  // The limit on kept buffers (frees the oldest past it); their bytes.
+  virtual void set_buffer_pool_limit(size_t) {}
+  virtual size_t unused_buffer_bytes() const { return 0; }
   virtual void write_buffer(BufferId b, size_t offset, const void *src, size_t bytes) = 0;
   virtual void read_buffer(BufferId b, size_t offset, void *dst, size_t bytes)        = 0;
   // write_buffer of rows rows of row_bytes each, src_stride bytes apart in src, to

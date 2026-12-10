@@ -17,6 +17,12 @@ export interface EncoderOptions {
   threads?: number;
   /** Mips 1 and smaller. Default true. */
   mips?: boolean;
+  /**
+   * The GPU device keeps the buffers of finished encodes for the next ones (no allocation
+   * per image), up to this many MB (default 512, or $GPUTEX_BUFFER_POOL_MB); past it the
+   * oldest are freed. 0: keep none.
+   */
+  bufferPoolMB?: number;
 }
 
 export interface EncodeOptions {
@@ -59,6 +65,14 @@ export class Encoder {
   encode(codestream: Uint8Array, options?: EncodeOptions): Promise<EncodedTexture>;
   /** No more encodes; the device is released once the running ones finish. */
   close(): void;
+  /**
+   * Frees the buffers the GPU device keeps between encodes (see bufferPoolMB), e.g. before
+   * other GPU work needs the memory. Returns true if they were freed now, false if an
+   * encode was running: then once it finishes. Later encodes allocate again.
+   */
+  releaseUnusedBuffers(): boolean;
+  /** Bytes of GPU memory in kept buffers, as of the last encode or release (0 on the CPU). */
+  readonly unusedBufferBytes: number;
 }
 
 export function info(): { version: string; backends: string[] };

@@ -104,10 +104,18 @@ enc.close();
 An `Encoder` opens one device (`enc.device`; null on the CPU, with the reason in
 `enc.deviceError`). Encodes run on the libuv thread pool; on one device they take turns, on the
 CPU several run at once (`UV_THREADPOOL_SIZE`). The node is built position-independent, with
-the library beside it (`$ORIGIN` run path). CTest `gputex_node_cpu` (and `gputex_node_vulkan` /
+the library beside it (`$ORIGIN` run path).
+
+The device keeps the GPU buffers of finished encodes for the next ones (see "Devices keep
+their pipelines and buffers" below). `new Encoder({ bufferPoolMB })` sets how much it may keep
+(default 512, or `$GPUTEX_BUFFER_POOL_MB`; 0 keeps none), `enc.unusedBufferBytes` shows how
+much it keeps, and `enc.releaseUnusedBuffers()` frees it, for example before other GPU work
+needs the memory: at once (returns true), or when the running encode finishes (false).
+
+CTest `gputex_node_cpu` (and `gputex_node_vulkan` /
 `gputex_node_webgpu`, labelled `gpu`) checks that the addon's blocks equal the tool's KTX for
 lossy, lossless, tiled and odd-sized HT streams, BC1 and ETC2, at reduce 0 and 1, plus
-concurrent encodes, options and errors.
+concurrent encodes, kept buffers and their release, options and errors.
 
 ## Verification
 

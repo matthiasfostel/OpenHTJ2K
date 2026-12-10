@@ -59,6 +59,16 @@ struct Encoder {
   std::mutex gpu_mutex;      // one encode at a time on the device
   std::atomic<int> pending{0};
   bool closed = false;
+  std::atomic<bool> release_requested{false};  // releaseUnusedBuffers() during an encode
+  std::atomic<double> unused_bytes{0};          // the device's kept buffers, after the last encode
+
+  // With gpu_mutex held.
+  void after_gpu_work() {
+#if defined(GPUTEX_GPU)
+    if (release_requested.exchange(false)) dev->release_unused_buffers();
+    unused_bytes = static_cast<double>(dev->unused_buffer_bytes());
+#endif
+  }
 
   bool has_device() const {
 #if defined(GPUTEX_GPU)
@@ -130,7 +140,7 @@ std::string format_name(TexFormat f) { return f == TexFormat::BC1 ? "bc1" : "etc
 
 void finalize_encoder(napi_env, void *data, void *) { delete static_cast<Encoder *>(data); }
 
-// new Encoder({ format, backend, threads, mips })
+// new Encoder({ format, backend, threads, mips, bufferPoolMB })
 napi_value encoder_new(napi_env env, napi_callback_info info) {
   size_t argc = 1;
   napi_value argv[1], self;
@@ -151,6 +161,8 @@ napi_value encoder_new(napi_env env, napi_callback_info info) {
   }
   if (err.empty()) get_uint(env, opts, "threads", &enc->base.threads, err);
   if (err.empty()) get_bool(env, opts, "mips", &enc->base.mips);
+  uint32_t pool_mb = UINT32_MAX;
+  if (err.empty()) get_uint(env, opts, "bufferPoolMB", &pool_mb, err);
   std::string backend = "auto";
   if (err.empty() && get_prop(env, opts, "backend", &v)) backend = get_string(env, v);
   if (err.empty() && backend != "auto" && backend != "cpu" && backend != "vulkan" && backend != "webgpu")
@@ -169,6 +181,7 @@ napi_value encoder_new(napi_env env, napi_callback_info info) {
     }
     if (enc->dev) {
       enc->device_name = enc->dev->name();
+      if (pool_mb != UINT32_MAX) enc->dev->set_buffer_pool_limit(size_t{pool_mb} << 20);
     } else if (backend != "auto") {
       napi_throw_error(env, nullptr, ("no " + backend + " device: " + derr).c_str());
       return nullptr;
@@ -233,7 +246,13 @@ void execute(napi_env, void *data) {
     if (job->enc->has_device()) {
       std::lock_guard<std::mutex> lock(job->enc->gpu_mutex);
       job->on_gpu = true;
-      job->result = gputex::gpu::run_gpu_pipeline(job->codestream, job->opt, *job->enc->dev);
+      try {
+        job->result = gputex::gpu::run_gpu_pipeline(job->codestream, job->opt, *job->enc->dev);
+      } catch (...) {
+        job->enc->after_gpu_work();
+        throw;
+      }
+      job->enc->after_gpu_work();
     } else
 #endif
     {
@@ -367,6 +386,39 @@ napi_value encoder_close(napi_env env, napi_callback_info info) {
   return nullptr;
 }
 
+// releaseUnusedBuffers(): frees the device's kept buffers now if no encode is running
+// (true), else as soon as the running one finishes (false).
+napi_value encoder_release_unused_buffers(napi_env env, napi_callback_info info) {
+  napi_value self, out;
+  napi_get_cb_info(env, info, nullptr, nullptr, &self, nullptr);
+  bool now = true;
+  Encoder *enc = unwrap(env, self);
+#if defined(GPUTEX_GPU)
+  if (enc != nullptr && enc->has_device()) {
+    std::unique_lock<std::mutex> lock(enc->gpu_mutex, std::try_to_lock);
+    if (lock.owns_lock()) {
+      enc->dev->release_unused_buffers();
+      enc->unused_bytes = static_cast<double>(enc->dev->unused_buffer_bytes());
+    } else {
+      enc->release_requested = true;
+      now = false;
+    }
+  }
+#else
+  (void)enc;
+#endif
+  napi_get_boolean(env, now, &out);
+  return out;
+}
+
+napi_value encoder_unused_buffer_bytes(napi_env env, napi_callback_info info) {
+  napi_value self, out;
+  napi_get_cb_info(env, info, nullptr, nullptr, &self, nullptr);
+  Encoder *enc = unwrap(env, self);
+  napi_create_double(env, enc != nullptr ? enc->unused_bytes.load() : 0.0, &out);
+  return out;
+}
+
 // info() -> { version, backends }
 napi_value info(napi_env env, napi_callback_info) {
   napi_value out, ver, list;
@@ -396,6 +448,10 @@ napi_value init(napi_env env, napi_value exports) {
   napi_property_descriptor props[] = {
       {"encode", nullptr, encoder_encode, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"close", nullptr, encoder_close, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"releaseUnusedBuffers", nullptr, encoder_release_unused_buffers, nullptr, nullptr, nullptr, napi_default,
+       nullptr},
+      {"unusedBufferBytes", nullptr, nullptr, encoder_unused_buffer_bytes, nullptr, nullptr, napi_default,
+       nullptr},
       {"device", nullptr, nullptr, encoder_device, nullptr, nullptr, napi_default, nullptr},
       {"deviceError", nullptr, nullptr, encoder_device_error, nullptr, nullptr, napi_default, nullptr},
       {"format", nullptr, nullptr, encoder_format, nullptr, nullptr, napi_default, nullptr},

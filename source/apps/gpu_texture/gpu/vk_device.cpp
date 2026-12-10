@@ -377,6 +377,10 @@ class VulkanDevice final : public Device {
   void release_unused_buffers() override {
     for (BufferId id : pool_.take_all()) free_buffer(id);
   }
+  void set_buffer_pool_limit(size_t bytes) override {
+    for (BufferId id : pool_.set_limit(bytes)) free_buffer(id);
+  }
+  size_t unused_buffer_bytes() const override { return pool_.bytes(); }
   void destroy_buffer(BufferId id) override {
     if (bufs_.at(id).buf == VK_NULL_HANDLE) return;
     if (!inflight_.empty())
