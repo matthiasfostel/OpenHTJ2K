@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -458,6 +459,9 @@ class VulkanDevice final : public Device {
   }
 
   PipelineId create_pipeline(const KernelCode &code, const std::vector<BindingKind> &layout) override {
+    const std::string key = pipeline_key(code, layout);
+    const auto known      = pipe_ids_.find(key);
+    if (known != pipe_ids_.end()) return known->second;
     Pipe p{};
     std::vector<VkDescriptorSetLayoutBinding> lb(layout.size());
     for (size_t i = 0; i < layout.size(); ++i) {
@@ -495,7 +499,9 @@ class VulkanDevice final : public Device {
     vkDestroyShaderModule(device_, sm, nullptr);
     check(r, "vkCreateComputePipelines");
     pipes_.push_back(p);
-    return static_cast<PipelineId>(pipes_.size() - 1);
+    const PipelineId id = static_cast<PipelineId>(pipes_.size() - 1);
+    pipe_ids_[key]      = id;
+    return id;
   }
 
   void dispatch(PipelineId pid, const std::vector<Binding> &bindings, uint32_t gx, uint32_t gy,
@@ -1050,6 +1056,7 @@ class VulkanDevice final : public Device {
   std::vector<double> stage_ns_;
   std::vector<Buf> bufs_;
   std::vector<Pipe> pipes_;
+  std::map<std::string, PipelineId> pipe_ids_;  // create_pipeline's cache
   std::vector<Tex> texs_;
 
 #define DECL(f) PFN_##f f = nullptr;

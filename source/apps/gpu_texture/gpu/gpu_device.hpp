@@ -57,6 +57,18 @@ struct Binding {
       : slot(slot_), buffer(buffer_), offset(offset_), size(size_) {}
 };
 
+// Identifies a kernel's compiled code and a binding layout (the code is static data).
+inline std::string pipeline_key(const KernelCode &code, const std::vector<BindingKind> &layout) {
+  std::string k(reinterpret_cast<const char *>(&code.data), sizeof(code.data));
+  k.append(reinterpret_cast<const char *>(&code.size), sizeof(code.size));
+  k.append(reinterpret_cast<const char *>(&code.wgsl), sizeof(code.wgsl));
+  k.append(reinterpret_cast<const char *>(&code.wgsl_size), sizeof(code.wgsl_size));
+  for (BindingKind b : layout) k.push_back(static_cast<char>('0' + static_cast<int>(b)));
+  k.push_back('|');
+  k += code.entry;
+  return k;
+}
+
 class Device {
  public:
   virtual ~Device()                = default;
@@ -108,6 +120,9 @@ class Device {
       write_buffer(b, offset + done, zeros.data(), std::min(zeros.size(), bytes - done));
   }
 
+  // A pipeline for a kernel and binding layout.  A device keeps its pipelines: asking again
+  // for the same kernel (same compiled code) and layout returns the same one, so each
+  // image after the first creates none.
   virtual PipelineId create_pipeline(const KernelCode &code, const std::vector<BindingKind> &layout) = 0;
 
   // Records a dispatch of groups (x, y, z) into the current batch.

@@ -31,6 +31,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -419,6 +420,9 @@ class WebGpuDevice final : public Device {
   }
 
   PipelineId create_pipeline(const KernelCode &code, const std::vector<BindingKind> &layout) override {
+    const std::string key = pipeline_key(code, layout);
+    const auto known      = pipe_ids_.find(key);
+    if (known != pipe_ids_.end()) return known->second;
     if (code.wgsl == nullptr) throw std::runtime_error("WebGPU: kernel " + code.entry + " has no WGSL");
     Pipe p;
     std::vector<WGPUBindGroupLayoutEntry> e(layout.size());
@@ -470,7 +474,9 @@ class WebGpuDevice final : public Device {
     wait(p_.DevicePopErrorScope(device_, ecb), "popErrorScope");
     if (s.error || p.pipe == nullptr)
       throw std::runtime_error("WebGPU: kernel " + code.entry + " rejected:\n" + s.msg);
-    return put(pipes_, p);
+    const PipelineId id = put(pipes_, p);
+    pipe_ids_[key]      = id;
+    return id;
   }
 
   void dispatch(PipelineId pid, const std::vector<Binding> &bindings, uint32_t gx, uint32_t gy,
@@ -899,6 +905,7 @@ class WebGpuDevice final : public Device {
   std::string name_, error_;
   std::vector<Buf> bufs_;
   std::vector<Pipe> pipes_;
+  std::map<std::string, PipelineId> pipe_ids_;  // create_pipeline's cache
   std::vector<Tex> texs_;
   std::vector<WGPUBuffer> retired_;
   bool inflight_ = false;  // flush() started work not waited for yet
