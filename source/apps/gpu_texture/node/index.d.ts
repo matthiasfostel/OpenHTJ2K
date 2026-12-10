@@ -10,9 +10,11 @@ export interface EncoderOptions {
    */
   backend?: 'auto' | 'cpu' | 'vulkan' | 'webgpu';
   /**
-   * Threads for the library's code-block decoding, per encode. Default 0: one per physical
-   * CPU core (on an 8-core, 16-thread CPU, 8 were faster than 16 and twice as fast as 1).
-   * With fewer than 4, HT code-blocks are decoded on the GPU instead.
+   * Threads for the library's code-block decoding, per encode. Default 0: chosen per file.
+   * HTJ2K: one per physical CPU core (on an 8-core, 16-thread CPU, 8 were faster than 16
+   * and twice as fast as 1). Part 1: every hardware thread (its block decoding is heavier:
+   * 16 threads 22.4 ms against 8 threads 29.5 ms). With fewer than 4, HT code-blocks are
+   * decoded on the GPU instead.
    */
   threads?: number;
   /** Mips 1 and smaller. Default true. */

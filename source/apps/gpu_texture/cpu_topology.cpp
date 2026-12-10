@@ -86,14 +86,26 @@ uint32_t physical_cores() {
 #endif
 }
 
-uint32_t default_threads() {
-  static const uint32_t n = [] {
-    const uint32_t cores = physical_cores();
-    if (cores != 0) return cores;
-    const uint32_t hw = std::thread::hardware_concurrency();
-    return std::max<uint32_t>(1, hw / 2);
+uint32_t hardware_threads() {
+#if defined(__linux__)
+  cpu_set_t set;
+  CPU_ZERO(&set);
+  if (sched_getaffinity(0, sizeof(set), &set) == 0) {
+    const int n = CPU_COUNT(&set);
+    if (n > 0) return static_cast<uint32_t>(n);
+  }
+#endif
+  return std::max<uint32_t>(1, std::thread::hardware_concurrency());
+}
+
+uint32_t default_threads(bool ht) {
+  static const uint32_t cores = [] {
+    const uint32_t c = physical_cores();
+    if (c != 0) return c;
+    return std::max<uint32_t>(1, std::thread::hardware_concurrency() / 2);
   }();
-  return n;
+  static const uint32_t all = hardware_threads();
+  return ht ? cores : all;
 }
 
 }  // namespace gputex

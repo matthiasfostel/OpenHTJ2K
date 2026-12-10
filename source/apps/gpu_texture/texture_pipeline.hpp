@@ -58,8 +58,10 @@ struct PipelineOptions {
   uint32_t region_batch = 16;
   // GPU path: the tile's last strip_rows rows in strips halving down to this many rows, with
   // regions dispatched as they are ready there (0: off), to shorten the GPU work left after
-  // the CPU's last strip.
-  uint32_t strip_tail = 0;
+  // the CPU's last strip.  kAuto: 128 for a Part 1 codestream (the GPU waits for the CPU:
+  // final wait 0.97 -> 0.52 ms on the mosaic), off for HTJ2K (no gain, slightly slower).
+  static constexpr uint32_t kAuto = 0xffffffffu;
+  uint32_t strip_tail             = kAuto;
   // GPU path: also fill a texture on this device from the encoded blocks (where the device
   // samples the format).  The blocks are read back either way; a caller that hands them to
   // another API (WebGL, the Node addon) turns this off.
@@ -109,6 +111,14 @@ struct TextureResult {
 };
 
 TextureResult run_pipeline(const std::vector<uint8_t> &codestream, const PipelineOptions &opt);
+
+// Whether a codestream is HTJ2K (Part 15: its main header has a CAP marker with the Part 15
+// bit), as the automatic settings (threads, strip_tail) tell Part 1 from HTJ2K.  Looks at
+// the first SOC + SIZ found in the first 64 KB (a bare codestream or a JP2/JPH file).
+bool codestream_is_ht(const std::vector<uint8_t> &codestream);
+// opt.threads and opt.strip_tail with the automatic values resolved for this codestream.
+uint32_t pipeline_threads(const PipelineOptions &opt, bool ht);
+uint32_t pipeline_strip_tail(const PipelineOptions &opt, bool ht);
 
 // Encodes mips 2.. of res from deferred[k] (the images made from the LL bands, k <= nl);
 // mips past nl are box-filtered from the one before.  hints2: the wavelet hints of mip 2's

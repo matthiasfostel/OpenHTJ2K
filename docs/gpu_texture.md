@@ -252,8 +252,8 @@ the next strip meanwhile; only the last step waits. On Vulkan, batches in flight
 their own command buffers and fence, later batches start with a barrier, and host writes
 to mapped buffers go through staging copies while work is in flight. Textures are
 byte-identical with and without strips (strips of 4 to 128 rows, both backends, with
-forced staging, Part 1 and HT streams, tiled and odd-sized). `-strip_tail N` (off by
-default) cuts the last strip into smaller ones and runs their regions as they are ready
+forced staging, Part 1 and HT streams, tiled and odd-sized). `-strip_tail N` (default 128
+for Part 1, off for HTJ2K) cuts the last strip into smaller ones and runs their regions as they are ready
 (no minimum batch in the tile's last `strip_rows` rows), to shorten the GPU work left after
 the CPU's last strip; textures are byte-identical with it (strips 16 to 512 rows, tails 1
 to 64, both backends).
@@ -393,9 +393,14 @@ against 16.1 with 8). The strips default to 512 rows and the region batches to
 16 → 11.0–11.5; ETC2 4 → 13.7, 6 → 12.6–12.7, 8 → 12.3–12.6, 12 → 12.2–12.7, 16 → 14.5.
 6–12 threads are best on that 8-core, 16-thread CPU; with 16 the thread that hands each
 strip to the GPU competes with the decoders and the final wait doubles. So `-threads 0`,
-and the Node addon by default, use one thread per physical core (`cpu_topology.cpp`: Linux
-CPU topology within the process's affinity, macOS `hw.physicalcpu`, Windows processor
-cores; else half the hardware threads).
+and the Node addon by default, use one thread per physical core for HTJ2K (`cpu_topology.cpp`:
+Linux CPU topology within the process's affinity, macOS `hw.physicalcpu`, Windows processor
+cores; else half the hardware threads). Part 1 is different: its block decoding is several
+times heavier and the GPU waits for it, so it gets every hardware thread (Part 1 mosaic,
+BC1: 22.4 ms with 16 threads against 29.5 ms with 8). The pipeline tells them apart by the
+codestream's CAP marker (`codestream_is_ht`). It also cuts Part 1's last strip smaller by
+default (`-strip_tail` 128: final wait 0.97 → 0.52 ms, end to end 29.8 → 29.5 ms with 8
+threads); for the HTJ2K cache that gained nothing (9.12 against 9.27 ms), so it stays off.
 
 Earlier (2026-12-04, 8 threads, before the 16-bit upload, strips and kernel tuning): HT
 mosaic `-gpu` 16.9 ms, `-cpu_decode` 21.5–24 ms, Part 1 111.6 ms.

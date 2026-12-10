@@ -649,16 +649,14 @@ std::vector<float> FusedPass::mip1_rgb() const {
   return v;
 }
 
-bool gpu_block_decode(const PipelineOptions &opt) {
+bool gpu_block_decode(const PipelineOptions &opt, uint32_t threads) {
   switch (opt.block_decode) {
     case PipelineOptions::BlockDecode::Cpu:
       return false;
     case PipelineOptions::BlockDecode::Gpu:
       return true;
-    default: {
-      const uint32_t threads = resolve_threads(opt.threads);
+    default:
       return threads < 4;
-    }
   }
 }
 
@@ -668,7 +666,10 @@ TextureResult run_gpu_pipeline(const std::vector<uint8_t> &codestream, const Pip
     throw std::runtime_error("the GPU path synthesizes chroma (-upsample synth)");
   if (opt.enc.luma_indices)
     throw std::runtime_error("the GPU BC1 encoder picks indices by RGB (no -luma_indices)");
-  const auto t_start = Clock::now();
+  const auto t_start     = Clock::now();
+  const bool ht          = codestream_is_ht(codestream);
+  const uint32_t threads = pipeline_threads(opt, ht);
+  const uint32_t tail    = pipeline_strip_tail(opt, ht);
   TextureResult res;
   FusedPass::Options fo;
   fo.format         = opt.format;
@@ -678,14 +679,13 @@ TextureResult run_gpu_pipeline(const std::vector<uint8_t> &codestream, const Pip
   fo.mips           = opt.mips;
   fo.flat_threshold = opt.flat_threshold;
   fo.enc            = opt.enc;
-  fo.gpu_decode     = gpu_block_decode(opt);
+  fo.gpu_decode     = gpu_block_decode(opt, threads);
   fo.region_batch   = opt.region_batch;
-  fo.tail_rows      = opt.strip_rows > 0 && opt.strip_tail > 0 ? (opt.strip_rows + 31) / 32 : 0;
+  fo.tail_rows      = opt.strip_rows > 0 && tail > 0 ? (opt.strip_rows + 31) / 32 : 0;
   FusedPass pass(dev, fo);
   res.stats.t_setup_ms = ms_since(t_start);
 
-  open_htj2k::openhtj2k_decoder dec(codestream.data(), codestream.size(), opt.reduce,
-                                    resolve_threads(opt.threads));
+  open_htj2k::openhtj2k_decoder dec(codestream.data(), codestream.size(), opt.reduce, threads);
   dec.parse();
   const uint16_t ncomp = dec.get_num_component();
   if (ncomp == 2 || ncomp == 0) throw std::runtime_error("1 or 3+ components are supported");
@@ -705,7 +705,7 @@ TextureResult run_gpu_pipeline(const std::vector<uint8_t> &codestream, const Pip
   // levels and the chroma finest level), then the rest top to bottom, so that the GPU
   // works on the regions of one strip while the library decodes the next.
   so.strip_rows  = opt.strip_rows;
-  so.strip_tail  = opt.strip_tail;
+  so.strip_tail  = tail;
   so.strip_halo  = 8;  // what region_ready() asks of the finest two levels
   so.strip_plane = [&](uint16_t c, uint8_t r) {
     const bool luma_like = !ycc || c == 0;

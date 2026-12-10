@@ -109,8 +109,9 @@ class FusedPass {
 // false; other code-blocks are decoded by the library on the CPU), the fused pass (stages
 // 3 and 4), then the coarse mips.  With a device that samples the format, the texture
 // is also uploaded through buffer -> texture copies (exercising that path).
-// Whether the pipeline decodes the HT code-blocks on the GPU (PipelineOptions::block_decode).
-bool gpu_block_decode(const PipelineOptions &opt);
+// Whether the pipeline decodes the HT code-blocks on the GPU (PipelineOptions::block_decode),
+// with this many decoding threads.
+bool gpu_block_decode(const PipelineOptions &opt, uint32_t threads);
 
 TextureResult run_gpu_pipeline(const std::vector<uint8_t> &codestream, const PipelineOptions &opt,
                                Device &dev);

@@ -147,7 +147,7 @@ napi_value encoder_new(napi_env env, napi_callback_info info) {
   NAPI_OK(napi_get_cb_info(env, info, &argc, argv, &self, nullptr));
   napi_value opts   = argc > 0 ? argv[0] : nullptr;
   auto enc          = std::make_unique<Encoder>();
-  enc->base.threads = 0;  // one per physical core (cpu_topology.hpp)
+  enc->base.threads = 0;  // per codestream: HTJ2K one per physical core, Part 1 all hardware threads
   std::string err;
   napi_value v;
   if (get_prop(env, opts, "format", &v)) {

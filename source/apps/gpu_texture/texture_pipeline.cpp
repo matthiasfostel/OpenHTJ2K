@@ -479,13 +479,46 @@ bool plan_codeblock(const PipelineOptions &opt, bool ycc, uint8_t nl, const subb
   }
 }
 
+bool codestream_is_ht(const std::vector<uint8_t> &cs) {
+  const size_t n = std::min<size_t>(cs.size(), 65536);
+  size_t at      = SIZE_MAX;
+  for (size_t i = 0; i + 3 < n; ++i)
+    if (cs[i] == 0xFF && cs[i + 1] == 0x4F && cs[i + 2] == 0xFF && cs[i + 3] == 0x51) {
+      at = i + 2;
+      break;
+    }
+  if (at == SIZE_MAX) return false;
+  // The main header's marker segments, up to the first tile (SOT) or the data.
+  while (at + 4 <= cs.size()) {
+    if (cs[at] != 0xFF) return false;
+    const uint8_t m = cs[at + 1];
+    if (m == 0x90 || m == 0x93 || m == 0xD9) return false;  // SOT, SOD, EOC
+    const size_t len = (size_t{cs[at + 2]} << 8) | cs[at + 3];
+    if (m == 0x50 && len >= 6 && at + 8 <= cs.size()) {    // CAP: Pcap
+      const uint32_t pcap = (uint32_t{cs[at + 4]} << 24) | (uint32_t{cs[at + 5]} << 16) |
+                            (uint32_t{cs[at + 6]} << 8) | cs[at + 7];
+      return (pcap & (uint32_t{1} << (32 - 15))) != 0;
+    }
+    if (len < 2) return false;
+    at += 2 + len;
+  }
+  return false;
+}
+
+uint32_t pipeline_threads(const PipelineOptions &opt, bool ht) { return resolve_threads(opt.threads, ht); }
+
+uint32_t pipeline_strip_tail(const PipelineOptions &opt, bool ht) {
+  if (opt.strip_tail != PipelineOptions::kAuto) return opt.strip_tail;
+  return ht ? 0u : 128u;
+}
+
 TextureResult run_pipeline(const std::vector<uint8_t> &codestream, const PipelineOptions &opt) {
   const auto t_start = Clock::now();
   TextureResult res;
   Pipeline P(opt, res);
 
   open_htj2k::openhtj2k_decoder dec(codestream.data(), codestream.size(), opt.reduce,
-                                    resolve_threads(opt.threads));
+                                    pipeline_threads(opt, codestream_is_ht(codestream)));
   dec.parse();
   const uint16_t ncomp = dec.get_num_component();
   if (ncomp == 2 || ncomp == 0) throw std::runtime_error("1 or 3+ components are supported");

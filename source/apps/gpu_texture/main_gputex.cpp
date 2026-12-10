@@ -57,7 +57,8 @@ void usage(const char *prog) {
       "  -planar_energy F        ETC2 guided: try planar below this hint energy (default 20)\n"
       "  -nomips                 mip 0 only\n"
       "  -reduce N               drop the N finest resolution levels\n"
-      "  -threads N              threads for code-block decoding (default 1; 0: one per physical core)\n"
+      "  -threads N              threads for code-block decoding (default 1; 0: HTJ2K one per physical\n"
+      "                          core, Part 1 every hardware thread)\n"
       "  -ppm file.ppm           write mip 0, decoded from the texture\n"
       "  -compare                also decode with the library and encode its pixels with the\n"
       "                          reference encoder; print PSNR and timings\n"
@@ -81,7 +82,8 @@ void usage(const char *prog) {
       "  -region_batch N         with strips: run the texture regions in batches of at least N rows of\n"
       "                          32x32 regions (default 16)\n"
       "  -strip_tail N           with strips: the last strip_rows rows in strips halving down to N rows,\n"
-      "                          their regions run as they are ready (default 0: off)\n",
+      "                          their regions run as they are ready (default: 128 for Part 1, 0: off\n"
+      "                          for HTJ2K)\n",
       prog, prog);
 }
 
@@ -276,7 +278,8 @@ int bench(const std::vector<uint8_t> &cs, const PipelineOptions &opt, bool use_g
   std::printf("  pipeline end to end             %9.2f (%.2f)\n", total.median(), total.min());
   std::printf(
       "    CPU: parse, CPU-decoded blocks %8.2f (%.2f)   threads %u%s%s\n", cpu.median(), cpu.min(),
-      resolve_threads(opt.threads), opt.threads == 0 ? " (auto: physical cores)" : "",
+      pipeline_threads(opt, codestream_is_ht(cs)),
+      opt.threads != 0 ? "" : codestream_is_ht(cs) ? " (auto, HTJ2K: physical cores)" : " (auto, Part 1: all hardware threads)",
       use_gpu ? (last.stats.blocks_on_gpu ? ", HT blocks on the GPU" : ", HT blocks on the CPU") : "");
   if (use_gpu) {
     std::printf("    pipeline creation, not above  %9.2f (%.2f)\n", setup.median(), setup.min());
