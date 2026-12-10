@@ -300,7 +300,7 @@ existing pipeline for the same kernel and binding layout. `destroy_buffer` keeps
 on the device once no submitted work uses it, and `create_buffer` hands out a kept buffer
 of the same kind that is large enough and at most a quarter larger. New buffers are
 allocated with their size rounded up to a step of 1/8 of its power of two, so a slightly
-larger next image still fits. On the 2048² mosaic the first image allocates 19 buffers and
+larger next image still fits. On a 768×512 test image the first image allocates 19 buffers and
 every later image none. Kept buffers count against `GPUTEX_BUFFER_POOL_MB` (default 512;
 the oldest are freed first), and `Device::release_unused_buffers()` frees them all. Kernels
 are bound to the size asked for, not the allocated one, and a buffer's contents are
