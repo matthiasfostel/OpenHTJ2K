@@ -34,9 +34,9 @@ using gputex::PipelineOptions;
 using gputex::TexFormat;
 using gputex::TextureResult;
 
-#define NAPI_OK(call)                                       \
-  do {                                                      \
-    if ((call) != napi_ok) return throw_last_error(env);    \
+#define NAPI_OK(call)                                    \
+  do {                                                   \
+    if ((call) != napi_ok) return throw_last_error(env); \
   } while (0)
 
 napi_value throw_last_error(napi_env env) {
@@ -44,7 +44,8 @@ napi_value throw_last_error(napi_env env) {
   napi_get_last_error_info(env, &info);
   bool pending = false;
   napi_is_exception_pending(env, &pending);
-  if (!pending) napi_throw_error(env, nullptr, info && info->error_message ? info->error_message : "Node-API error");
+  if (!pending)
+    napi_throw_error(env, nullptr, info && info->error_message ? info->error_message : "Node-API error");
   return nullptr;
 }
 
@@ -74,15 +75,15 @@ struct Encoder {
 };
 
 struct Job {
-  Encoder *enc = nullptr;
-  napi_ref owner = nullptr;  // keeps the Encoder's JS object alive while the job runs
-  napi_async_work work = nullptr;
+  Encoder *enc           = nullptr;
+  napi_ref owner         = nullptr;  // keeps the Encoder's JS object alive while the job runs
+  napi_async_work work   = nullptr;
   napi_deferred deferred = nullptr;
   std::vector<uint8_t> codestream;
   PipelineOptions opt;
   TextureResult result;
   bool on_gpu = false;
-  double ms = 0;
+  double ms   = 0;
   std::string error;
 };
 
@@ -109,7 +110,8 @@ bool get_uint(napi_env env, napi_value obj, const char *name, uint32_t *out, std
   napi_value v;
   if (!get_prop(env, obj, name, &v)) return true;
   double d;
-  if (napi_get_value_double(env, v, &d) != napi_ok || !(d >= 0) || d > 4294967295.0 || d != static_cast<uint32_t>(d)) {
+  if (napi_get_value_double(env, v, &d) != napi_ok || !(d >= 0) || d > 4294967295.0
+      || d != static_cast<uint32_t>(d)) {
     err = std::string(name) + " must be a non-negative integer";
     return false;
   }
@@ -133,9 +135,9 @@ napi_value encoder_new(napi_env env, napi_callback_info info) {
   size_t argc = 1;
   napi_value argv[1], self;
   NAPI_OK(napi_get_cb_info(env, info, &argc, argv, &self, nullptr));
-  napi_value opts = argc > 0 ? argv[0] : nullptr;
-  auto enc        = std::make_unique<Encoder>();
-  enc->base.threads = 1;
+  napi_value opts   = argc > 0 ? argv[0] : nullptr;
+  auto enc          = std::make_unique<Encoder>();
+  enc->base.threads = 0;  // one per physical core (cpu_topology.hpp)
   std::string err;
   napi_value v;
   if (get_prop(env, opts, "format", &v)) {
@@ -175,7 +177,8 @@ napi_value encoder_new(napi_env env, napi_callback_info info) {
     }
 #else
     if (backend != "auto") {
-      napi_throw_error(env, nullptr, "built without a GPU backend (OPENHTJ2K_GPUTEX_VULKAN / OPENHTJ2K_GPUTEX_WEBGPU)");
+      napi_throw_error(env, nullptr,
+                       "built without a GPU backend (OPENHTJ2K_GPUTEX_VULKAN / OPENHTJ2K_GPUTEX_WEBGPU)");
       return nullptr;
     }
     enc->device_error = "built without a GPU backend";
@@ -207,7 +210,7 @@ napi_value encoder_device(napi_env env, napi_callback_info info) {
 napi_value encoder_device_error(napi_env env, napi_callback_info info) {
   napi_value self, out;
   napi_get_cb_info(env, info, nullptr, nullptr, &self, nullptr);
-  Encoder *enc = unwrap(env, self);
+  Encoder *enc        = unwrap(env, self);
   const std::string s = enc ? enc->device_error : std::string();
   napi_create_string_utf8(env, s.c_str(), s.size(), &out);
   return out;
@@ -223,8 +226,8 @@ napi_value encoder_format(napi_env env, napi_callback_info info) {
 }
 
 void execute(napi_env, void *data) {
-  Job *job        = static_cast<Job *>(data);
-  const auto t0   = std::chrono::steady_clock::now();
+  Job *job      = static_cast<Job *>(data);
+  const auto t0 = std::chrono::steady_clock::now();
   try {
 #if defined(GPUTEX_GPU)
     if (job->enc->has_device()) {
@@ -371,8 +374,8 @@ napi_value info(napi_env env, napi_callback_info) {
 #define GPUTEX_STR2(x) #x
 #define GPUTEX_STR(x) GPUTEX_STR2(x)
   napi_create_string_utf8(env,
-                          GPUTEX_STR(OPENHTJ2K_VERSION_MAJOR) "." GPUTEX_STR(OPENHTJ2K_VERSION_MINOR) "." GPUTEX_STR(
-                              OPENHTJ2K_VERSION_PATCH),
+                          GPUTEX_STR(OPENHTJ2K_VERSION_MAJOR) "." GPUTEX_STR(
+                              OPENHTJ2K_VERSION_MINOR) "." GPUTEX_STR(OPENHTJ2K_VERSION_PATCH),
                           NAPI_AUTO_LENGTH, &ver);
   napi_set_named_property(env, out, "version", ver);
   std::vector<std::string> backends;
@@ -398,8 +401,9 @@ napi_value init(napi_env env, napi_value exports) {
       {"format", nullptr, nullptr, encoder_format, nullptr, nullptr, napi_default, nullptr},
   };
   napi_value cls, fn;
-  if (napi_define_class(env, "Encoder", NAPI_AUTO_LENGTH, encoder_new, nullptr, sizeof props / sizeof props[0], props,
-                        &cls) != napi_ok)
+  if (napi_define_class(env, "Encoder", NAPI_AUTO_LENGTH, encoder_new, nullptr,
+                        sizeof props / sizeof props[0], props, &cls)
+      != napi_ok)
     return nullptr;
   napi_set_named_property(env, exports, "Encoder", cls);
   napi_create_function(env, "info", NAPI_AUTO_LENGTH, info, nullptr, &fn);

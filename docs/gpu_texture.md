@@ -352,6 +352,15 @@ against 16.1 with 8). The strips default to 512 rows and the region batches to
 16 rows: on these two files the sweep over 128/256/512 rows and 8/16/32-row batches put
 512 rows best or level, and the batch sizes within noise of each other.
 
+**Thread count** (cached mosaic, HTJ2K, 2026-12-10, medians of 10 runs, two sweeps): BC1
+1 → 12.0–15.1 ms (HT blocks on the GPU), 4 → 11.6, 6 → 9.6–9.9, 8 → 9.6–9.7, 12 → 9.8,
+16 → 11.0–11.5; ETC2 4 → 13.7, 6 → 12.6–12.7, 8 → 12.3–12.6, 12 → 12.2–12.7, 16 → 14.5.
+6–12 threads are best on that 8-core, 16-thread CPU; with 16 the thread that hands each
+strip to the GPU competes with the decoders and the final wait doubles. So `-threads 0`,
+and the Node addon by default, use one thread per physical core (`cpu_topology.cpp`: Linux
+CPU topology within the process's affinity, macOS `hw.physicalcpu`, Windows processor
+cores; else half the hardware threads).
+
 Earlier (2026-12-04, 8 threads, before the 16-bit upload, strips and kernel tuning): HT
 mosaic `-gpu` 16.9 ms, `-cpu_decode` 21.5–24 ms, Part 1 111.6 ms.
 

@@ -3,6 +3,8 @@
 
 #include "gpu_fused.hpp"
 
+#include "../cpu_topology.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
@@ -526,7 +528,7 @@ bool gpu_block_decode(const PipelineOptions &opt) {
     case PipelineOptions::BlockDecode::Gpu:
       return true;
     default: {
-      const uint32_t threads = opt.threads != 0 ? opt.threads : std::thread::hardware_concurrency();
+      const uint32_t threads = resolve_threads(opt.threads);
       return threads < 4;
     }
   }
@@ -553,7 +555,8 @@ TextureResult run_gpu_pipeline(const std::vector<uint8_t> &codestream, const Pip
   FusedPass pass(dev, fo);
   res.stats.t_setup_ms = ms_since(t_start);
 
-  open_htj2k::openhtj2k_decoder dec(codestream.data(), codestream.size(), opt.reduce, opt.threads);
+  open_htj2k::openhtj2k_decoder dec(codestream.data(), codestream.size(), opt.reduce,
+                                    resolve_threads(opt.threads));
   dec.parse();
   const uint16_t ncomp = dec.get_num_component();
   if (ncomp == 2 || ncomp == 0) throw std::runtime_error("1 or 3+ components are supported");

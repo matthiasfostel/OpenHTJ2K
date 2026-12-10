@@ -3,6 +3,8 @@
 
 #include "texture_pipeline.hpp"
 
+#include "cpu_topology.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -463,7 +465,8 @@ TextureResult run_pipeline(const std::vector<uint8_t> &codestream, const Pipelin
   TextureResult res;
   Pipeline P(opt, res);
 
-  open_htj2k::openhtj2k_decoder dec(codestream.data(), codestream.size(), opt.reduce, opt.threads);
+  open_htj2k::openhtj2k_decoder dec(codestream.data(), codestream.size(), opt.reduce,
+                                    resolve_threads(opt.threads));
   dec.parse();
   const uint16_t ncomp = dec.get_num_component();
   if (ncomp == 2 || ncomp == 0) throw std::runtime_error("1 or 3+ components are supported");

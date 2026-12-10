@@ -22,6 +22,7 @@
 #include "decoder.hpp"
 #include "texture_io.hpp"
 #include "texture_pipeline.hpp"
+#include "cpu_topology.hpp"
 #include "tile_model.hpp"
 #ifdef GPUTEX_GPU
   #include "gpu/gpu_device.hpp"
@@ -56,7 +57,7 @@ void usage(const char *prog) {
       "  -planar_energy F        ETC2 guided: try planar below this hint energy (default 20)\n"
       "  -nomips                 mip 0 only\n"
       "  -reduce N               drop the N finest resolution levels\n"
-      "  -threads N              threads for code-block decoding (default 1)\n"
+      "  -threads N              threads for code-block decoding (default 1; 0: one per physical core)\n"
       "  -ppm file.ppm           write mip 0, decoded from the texture\n"
       "  -compare                also decode with the library and encode its pixels with the\n"
       "                          reference encoder; print PSNR and timings\n"
@@ -272,8 +273,8 @@ int bench(const std::vector<uint8_t> &cs, const PipelineOptions &opt, bool use_g
               last.height, opt.format == TexFormat::BC1 ? "BC1" : "ETC2", last.mips.size(), runs);
   std::printf("  pipeline end to end             %9.2f (%.2f)\n", total.median(), total.min());
   std::printf(
-      "    CPU: parse, CPU-decoded blocks %8.2f (%.2f)   threads %u%s\n", cpu.median(), cpu.min(),
-      opt.threads,
+      "    CPU: parse, CPU-decoded blocks %8.2f (%.2f)   threads %u%s%s\n", cpu.median(), cpu.min(),
+      resolve_threads(opt.threads), opt.threads == 0 ? " (auto: physical cores)" : "",
       use_gpu ? (last.stats.blocks_on_gpu ? ", HT blocks on the GPU" : ", HT blocks on the CPU") : "");
   if (use_gpu) {
     std::printf("    pipeline creation, not above  %9.2f (%.2f)\n", setup.median(), setup.min());

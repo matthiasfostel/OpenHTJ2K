@@ -9,7 +9,11 @@ export interface EncoderOptions {
    * 'vulkan' / 'webgpu': that backend, or the constructor throws. 'cpu': no GPU.
    */
   backend?: 'auto' | 'cpu' | 'vulkan' | 'webgpu';
-  /** Threads for the library's code-block decoding, per encode; 0 = all. Default 1. */
+  /**
+   * Threads for the library's code-block decoding, per encode. Default 0: one per physical
+   * CPU core (on an 8-core, 16-thread CPU, 8 were faster than 16 and twice as fast as 1).
+   * With fewer than 4, HT code-blocks are decoded on the GPU instead.
+   */
   threads?: number;
   /** Mips 1 and smaller. Default true. */
   mips?: boolean;

@@ -12,6 +12,7 @@ foreach(_t IN LISTS OPENHTJ2K_GPUTEX_TARGETS)
           block_codecs.cpp
           texture_pipeline.cpp
           texture_io.cpp
+          cpu_topology.cpp
   )
 endforeach()
 
