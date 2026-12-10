@@ -120,9 +120,16 @@ class WebGpuDevice final : public Device {
 
   bool init(std::string &error) {
     const char *env = std::getenv("GPUTEX_DAWN_LIB");
+    // Dawn's own symbols first (glibc's RTLD_DEEPBIND): a host process can export libraries
+    // Dawn also contains under the same names, and Dawn must not call into those.  Node.js
+    // exports V8's Abseil, a different version: Dawn crashed in its Vulkan start-up there.
+    int flags = RTLD_NOW | RTLD_LOCAL;
+#ifdef RTLD_DEEPBIND
+    flags |= RTLD_DEEPBIND;
+#endif
     for (const char *path : {env, GPUTEX_DAWN_LIBRARY, "libdawn.so"}) {
       if (path == nullptr || *path == 0) continue;
-      lib_ = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+      lib_ = dlopen(path, flags);
       if (lib_ != nullptr) break;
     }
     if (lib_ == nullptr) {
