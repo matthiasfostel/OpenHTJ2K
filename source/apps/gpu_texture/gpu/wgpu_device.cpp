@@ -28,6 +28,7 @@
 #include <dlfcn.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -304,6 +305,8 @@ class WebGpuDevice final : public Device {
     WGPULimits lim = WGPU_LIMITS_INIT;
     p_.DeviceGetLimits(device_, &lim);
     uniform_align_ = lim.minUniformBufferOffsetAlignment;
+    const char *trace = std::getenv("GPUTEX_TRACE");
+    trace_            = trace != nullptr && *trace != 0 && *trace != '0';
     max_binding_   = static_cast<size_t>(lim.maxStorageBufferBindingSize);
     return true;
   }
@@ -507,6 +510,15 @@ class WebGpuDevice final : public Device {
 
   // The upload command buffer, then the batch's: submits are ordered on the queue.
   void flush() override {
+    if (upload_ == nullptr && encoder_ == nullptr) return;
+    const double t0 = trace_ ? now_ms() : 0.0;
+    flush_work();
+    if (trace_ && timing_) {
+      batches_.push_back(Batch{t0, now_ms() - t0});
+      batch_ = static_cast<uint32_t>(batches_.size());
+    }
+  }
+  void flush_work() {
     if (upload_ != nullptr) {
       submit_uploads();
       inflight_ = true;
@@ -523,6 +535,7 @@ class WebGpuDevice final : public Device {
     inflight_ = true;
   }
   void submit() override {
+    wait_start_ = trace_ ? now_ms() : 0.0;
     flush();
     if (!inflight_) return;
     WGPUQueueWorkDoneCallbackInfo wcb = WGPU_QUEUE_WORK_DONE_CALLBACK_INFO_INIT;
@@ -722,7 +735,7 @@ class WebGpuDevice final : public Device {
     if (upload_ == nullptr) return;
     if (up_q0_ != kNoQuery) {
       const uint32_t q1 = timestamp(upload_);
-      if (q1 != kNoQuery) spans_.push_back(Span{up_q0_, q1, GPU_STAGE_UPLOAD});
+      if (q1 != kNoQuery) spans_.push_back(Span{up_q0_, q1, GPU_STAGE_UPLOAD, batch_});
     }
     WGPUCommandBuffer cb = p_.CommandEncoderFinish(upload_, nullptr);
     p_.CommandEncoderRelease(upload_);
@@ -754,7 +767,16 @@ class WebGpuDevice final : public Device {
   static constexpr uint32_t kQueries = 4096, kNoQuery = UINT32_MAX;
   struct Span {
     uint32_t q0, q1, stage;  // GPU time between two timestamps, and its stage
+    uint32_t batch;          // the flush() it went out with (GPUTEX_TRACE)
   };
+  struct Batch {
+    double host_ms;    // when flush() was called
+    double submit_ms;  // how long flush() took (Dawn: finish, validation, submit)
+  };
+  static double now_ms() {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+  }
   // A timestamp in enc after the commands recorded before (an empty pass writing one at its
   // end), or kNoQuery.
   uint32_t timestamp(WGPUCommandEncoder enc) {
@@ -777,7 +799,7 @@ class WebGpuDevice final : public Device {
     if (seg_q_ != kNoQuery && seg_stage_ == stage_) return;
     end_pass();
     const uint32_t q = timestamp(encoder_);
-    if (seg_q_ != kNoQuery && q != kNoQuery) spans_.push_back(Span{seg_q_, q, seg_stage_});
+    if (seg_q_ != kNoQuery && q != kNoQuery) spans_.push_back(Span{seg_q_, q, seg_stage_, batch_});
     seg_q_     = q;
     seg_stage_ = stage_;
   }
@@ -785,7 +807,7 @@ class WebGpuDevice final : public Device {
     if (seg_q_ == kNoQuery) return;
     end_pass();
     const uint32_t q = timestamp(encoder_);
-    if (q != kNoQuery) spans_.push_back(Span{seg_q_, q, seg_stage_});
+    if (q != kNoQuery) spans_.push_back(Span{seg_q_, q, seg_stage_, batch_});
     seg_q_ = kNoQuery;
   }
   // Resolves the timestamps written since the last resolve into the mappable buffer (from a
@@ -824,10 +846,43 @@ class WebGpuDevice final : public Device {
       const uint64_t *t = static_cast<const uint64_t *>(p_.BufferGetConstMappedRange(times_, 0, n));
       for (const Span &s : spans_)
         if (t[s.q1] > t[s.q0]) stage_ns_[s.stage] += static_cast<double>(t[s.q1] - t[s.q0]);
+      if (trace_ && batches_.size() > 1) trace_batches(t);
       p_.BufferUnmap(times_);
     }
     spans_.clear();
+    batches_.clear();
+    batch_ = 0;
     used_q_ = resolved_q_ = 0;
+  }
+
+  // GPUTEX_TRACE=1 (with timing on, as -bench sets it): for each wait on more than one
+  // batch, when each batch was submitted, how long submitting took on the host, and when the
+  // GPU ran it, in ms from the first (as the Vulkan backend prints it, plus the submit time).
+  void trace_batches(const uint64_t *t) {
+    const double h0 = batches_.front().host_ms;
+    std::fprintf(stderr, "trace: %zu batches, wait called at %.2f ms\n", batches_.size(), wait_start_ - h0);
+    uint64_t g0 = 0;
+    for (const Span &s : spans_)
+      if (s.batch == 0 && (g0 == 0 || t[s.q0] < g0)) g0 = t[s.q0];
+    for (uint32_t k = 0; k < batches_.size(); ++k) {
+      uint64_t a = 0, b = 0;
+      std::vector<double> st(GPU_NUM_STAGES, 0.0);
+      for (const Span &s : spans_) {
+        if (s.batch != k || t[s.q1] < t[s.q0]) continue;
+        if (a == 0 || t[s.q0] < a) a = t[s.q0];
+        if (t[s.q1] > b) b = t[s.q1];
+        st[s.stage] += static_cast<double>(t[s.q1] - t[s.q0]) * 1e-6;
+      }
+      if (a == 0) continue;
+      if (g0 == 0) g0 = a;
+      std::fprintf(stderr, "  batch %2u: submitted %7.2f (took %5.2f)  GPU %7.2f .. %7.2f ", k,
+                   batches_[k].host_ms - h0, batches_[k].submit_ms,
+                   (static_cast<double>(a) - static_cast<double>(g0)) * 1e-6,
+                   (static_cast<double>(b) - static_cast<double>(g0)) * 1e-6);
+      for (uint32_t i = 0; i < GPU_NUM_STAGES; ++i)
+        if (st[i] > 0.005) std::fprintf(stderr, " %s %.2f", gpu_stage_name(i), st[i]);
+      std::fprintf(stderr, "\n");
+    }
   }
 
   void wait(WGPUFuture f, const char *what) {
@@ -925,6 +980,10 @@ class WebGpuDevice final : public Device {
   uint32_t used_q_ = 0, resolved_q_ = 0;
   uint32_t stage_ = 0, seg_stage_ = 0, seg_q_ = kNoQuery, up_q0_ = kNoQuery;
   std::vector<Span> spans_;
+  bool trace_ = false;  // GPUTEX_TRACE=1: print a timeline of the batches
+  std::vector<Batch> batches_;
+  uint32_t batch_    = 0;
+  double wait_start_ = 0;
   std::vector<double> stage_ns_;
 };
 
