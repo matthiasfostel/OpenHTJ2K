@@ -280,7 +280,9 @@ int bench(const std::vector<uint8_t> &cs, const PipelineOptions &opt, bool use_g
       "    CPU: parse, CPU-decoded blocks %8.2f (%.2f)   threads %u%s%s\n", cpu.median(), cpu.min(),
       pipeline_threads(opt, codestream_is_ht(cs)),
       opt.threads != 0 ? "" : codestream_is_ht(cs) ? " (auto, HTJ2K: physical cores)" : " (auto, Part 1: all hardware threads)",
-      use_gpu ? (last.stats.blocks_on_gpu ? ", HT blocks on the GPU" : ", HT blocks on the CPU") : "");
+      !use_gpu || !codestream_is_ht(cs) ? ""  // Part 1: no HT blocks
+      : last.stats.blocks_on_gpu        ? ", HT blocks on the GPU"
+                                        : ", HT blocks on the CPU");
   if (use_gpu) {
     std::printf("    pipeline creation, not above  %9.2f (%.2f)\n", setup.median(), setup.min());
     std::printf("  host side (wall clock):\n");
