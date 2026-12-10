@@ -57,6 +57,7 @@ void usage(const char *prog) {
       "  -luma_fit               ETC2 guided: tables/modifiers fitted on luma (~0.3 dB worse)\n"
       "  -hinted_flip            ETC2 guided: only the flip the hints choose (~0.4 dB worse)\n"
       "  -planar_energy F        ETC2 guided: try planar below this hint energy (default 20)\n"
+      "  -eac_fast               etc2a: faster EAC alpha search (~2.5x, 0.4-1 dB less alpha)\n"
       "  -nomips                 mip 0 only\n"
       "  -reduce N               drop the N finest resolution levels\n"
       "  -threads N              threads for code-block decoding (default 1; 0: HTJ2K one per physical\n"
@@ -732,6 +733,8 @@ int main(int argc, char *argv[]) {
       opt.enc.luma_fit = true;
     else if (a == "-hinted_flip")
       opt.enc.both_flips = false;
+    else if (a == "-eac_fast")
+      opt.enc.eac_fast = true;
     else if (a == "-planar_energy")
       opt.enc.planar_energy = std::stof(next());
     else if (a == "-reduce")

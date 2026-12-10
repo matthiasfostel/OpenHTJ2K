@@ -115,6 +115,14 @@ the same alpha gives the same block on the CPU and the GPU:
   6-value mode (exact 0 and 255) around the other pixels' range.
 - EAC: every table, with the multiplier that spans the block's range and the next one, and
   bases around the centred one (±1), stopping a candidate once it is worse.
+- EAC fast (`-eac_fast`, Node `eacFast`, `EncodeOptions::eac_fast`): per table only the
+  multiplier that spans the range, rounded to the nearest, and the centred base: 1 fit per
+  table instead of up to 6. About 2.5 times faster on the CPU (1.9–2.4 µs against 4.7–5.2 µs a
+  non-constant block in the search harness). On the 768×512 RGBA test image: 0.5 dB less alpha at mip 0
+  (60.28 against 60.76 dB), 1.6 dB at mip 1, 0.6–0.8 dB at mips 2–4; still far above the
+  colour's PSNR. (Rounding the multiplier down instead of to the nearest cost another 2 dB
+  on lossy-looking alpha at the same speed. Least-squares fits of base and multiplier per
+  table were tried as well: no better than the grid search for their cost.)
 Constant blocks and hard 0 / 255 edges come out exact; smooth ramps within a few per cent
 of the brute-force optimum; edges next to ramps leave some error (a local optimum the
 search does not leave), which on real alpha planes was negligible:
@@ -136,7 +144,7 @@ time to mips 0 and 1 for 0.1–0.3 dB of alpha at mip 0 (up to 1.25 dB at mips 1
 blocks hold more edges; alpha stays far above the colour's PSNR either way). On the CPU the
 narrow searches are 3.5 (BC3) and 2.1 (EAC) times faster on lossy-looking alpha.
 
-Tests: `gputex_{bc3,etc2a}_*` (CPU, alpha at least 45 dB against the library's decode),
+Tests: `gputex_{bc3,etc2a}_*` and `gputex_etc2a_fast_*` (CPU, alpha at least 45 dB against the library's decode),
 `gputex_{gpu,wgpu}_fused_{bc3,etc2a}_*` (GPU against CPU, HT blocks decoded on either: alpha
 within 50 dB), on `tests/data/gputex_rgba.j2c`, `gputex_rgba_lossless.j2c` and
 `gputex_grey_alpha.j2c` (a 256 × 192 crop of kodim23 with an alpha plane of a ramp, a soft

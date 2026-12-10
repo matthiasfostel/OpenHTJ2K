@@ -359,7 +359,7 @@ void FusedPass::open_tile(const open_htj2k::subband_tile &t, uint16_t nc, bool y
   fp.pitch1         = pitch1_;
   fp.flags          = 2u | (opt_.debug_pixels ? 1u : 0u) | (opt_.reference ? 4u : 0u)
              | (format_is_etc(opt_.format) ? 8u : 0u) | (opt_.hints ? 16u : 0u)
-             | (opt_.enc.luma_fit ? 32u : 0u) | (opt_.enc.both_flips ? 64u : 0u);
+             | (opt_.enc.luma_fit ? 32u : 0u) | (opt_.enc.both_flips ? 64u : 0u) | (opt_.enc.eac_fast ? 128u : 0u);
   // GPUTEX_NO_ENCODE=1 (timing only, the texture is left empty): the fused regions
   // synthesize their pixels but encode no blocks, to time the two apart.
   if (const char *ne = std::getenv("GPUTEX_NO_ENCODE"))
@@ -463,7 +463,7 @@ size_t FusedPass::coarse_slot() {
 
 uint32_t FusedPass::coarse_flags() const {
   return (opt_.reference ? 4u : 0u) | (format_is_etc(opt_.format) ? 8u : 0u)
-         | (opt_.enc.luma_fit ? 32u : 0u) | (opt_.enc.both_flips ? 64u : 0u);
+         | (opt_.enc.luma_fit ? 32u : 0u) | (opt_.enc.both_flips ? 64u : 0u) | (opt_.enc.eac_fast ? 128u : 0u);
 }
 
 // Mips 2..nl of the tile: its LL bands into the mips' RGB images.

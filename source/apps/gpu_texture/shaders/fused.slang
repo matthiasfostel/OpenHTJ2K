@@ -51,7 +51,8 @@ struct FusedParams {
   uint nc, ycc, transformation, gy0;  // gy0: the dispatch's first row of regions
   uint out0, out1, pix1, pad2;  // float offsets of the mip 0 and mip 1 debug images; pix: mip 1's planes
   uint flags;                   // 1: debug images, 2: blocks, 4: reference encoder, 8: ETC2 (else BC1),
-                                // 16: wavelet hints, 32: ETC2 luma fit, 64: ETC2 both flips
+                                // 16: wavelet hints, 32: ETC2 luma fit, 64: ETC2 both flips,
+                                // 128: EAC fast
   uint bw0, bw1;                // blocks per row of mips 0 and 1
   uint refine;                  // least-squares refinements of the guided encoder
   uint blk0, blk1, pitch0, pitch1;  // word offsets of the mip 0 and mip 1 blocks; pix: words per row
@@ -520,7 +521,7 @@ uint2 encode_alpha(uint a[16]) {
 #if defined(ENC_ALPHA_BC3)
   return bc3_alpha_encode(a);
 #elif defined(ENC_ALPHA_EAC)
-  return eac_alpha_encode(a);
+  return eac_alpha_encode(a, (P.flags & 128) != 0);
 #else
   return uint2(0, 0);
 #endif

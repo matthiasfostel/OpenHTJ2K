@@ -189,7 +189,7 @@ static const int kEac[128] = {
 
 uint bswap32(uint v) { return (v >> 24) | ((v >> 8) & 0xff00u) | ((v << 8) & 0xff0000u) | (v << 24); }
 
-public uint2 eac_alpha_encode(uint a[16]) {
+public uint2 eac_alpha_encode(uint a[16], bool fast) {
   int mn = 255, mx = 0;
   [ForceUnroll]
   for (int i = 0; i < 16; ++i) {
@@ -203,10 +203,15 @@ public uint2 eac_alpha_encode(uint a[16]) {
   if (mn != mx) {
     for (int t = 0; t < 16 && best > 0; ++t) {
       int lo = kEac[8 * t + 3], hi = kEac[8 * t + 7];
-      int m_fit = (mx - mn) / (hi - lo);
-      for (int m = max(1, m_fit); m <= min(15, m_fit + 1); ++m) {
+      int m0 = max(1, (mx - mn) / (hi - lo)), m1 = min(15, m0 + 1), dbr = 1;
+      if (fast) {
+        m0  = min(15, max(1, ((mx - mn) * 2 + (hi - lo)) / (2 * (hi - lo))));
+        m1  = m0;
+        dbr = 0;
+      }
+      for (int m = m0; m <= m1; ++m) {
         int bc = (2 * (mx + mn) - (hi + lo) * m * 2 + 2) / 4;
-        for (int db = -1; db <= 1; ++db) {
+        for (int db = -dbr; db <= dbr; ++db) {
           int base = bc + db;
           if (base < 0 || base > 255) continue;
           int v[8];

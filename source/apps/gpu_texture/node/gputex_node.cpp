@@ -176,6 +176,7 @@ napi_value encoder_new(napi_env env, napi_callback_info info) {
   }
   if (err.empty()) get_uint(env, opts, "threads", &enc->base.threads, err);
   if (err.empty()) get_bool(env, opts, "mips", &enc->base.mips);
+  if (err.empty()) get_bool(env, opts, "eacFast", &enc->base.enc.eac_fast);
   uint32_t pool_mb = UINT32_MAX;
   if (err.empty()) get_uint(env, opts, "bufferPoolMB", &pool_mb, err);
   std::string backend = "auto";

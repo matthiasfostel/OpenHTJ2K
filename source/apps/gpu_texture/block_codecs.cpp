@@ -789,7 +789,7 @@ void bc3_alpha_decode(const uint8_t in[8], uint8_t a[16]) {
   for (int i = 0; i < 16; ++i) a[i] = static_cast<uint8_t>(v[(bits >> (3 * i)) & 7]);
 }
 
-void eac_alpha_encode(const uint8_t a[16], uint8_t out[8]) {
+void eac_alpha_encode(const uint8_t a[16], uint8_t out[8], bool fast) {
   int mn = 255, mx = 0;
   for (int i = 0; i < 16; ++i) {
     mn = std::min(mn, static_cast<int>(a[i]));
@@ -803,11 +803,17 @@ void eac_alpha_encode(const uint8_t a[16], uint8_t out[8]) {
     uint8_t idx[16];
     for (int t = 0; t < 16 && best > 0; ++t) {
       const int lo = kEacTable[t][3], hi = kEacTable[t][7];  // the extreme modifiers
-      const int m_fit = (mx - mn) / (hi - lo);
-      for (int m = std::max(1, m_fit); m <= std::min(15, m_fit + 1); ++m) {
+      // The multipliers whose span covers the block's range: rounded down and up, or (fast)
+      // rounded to the nearest.
+      int m0 = std::max(1, (mx - mn) / (hi - lo)), m1 = std::min(15, m0 + 1), dbr = 1;
+      if (fast) {
+        m0 = m1 = std::min(15, std::max(1, ((mx - mn) * 2 + (hi - lo)) / (2 * (hi - lo))));
+        dbr     = 0;
+      }
+      for (int m = m0; m <= m1; ++m) {
         // The base that centres the table's span on the block's range, and around it.
         const int b = (2 * (mx + mn) - (hi + lo) * m * 2 + 2) / 4;
-        for (int db = -1; db <= 1; ++db) {
+        for (int db = -dbr; db <= dbr; ++db) {
           const int base = b + db;
           if (base < 0 || base > 255) continue;
           eac_values(base, m, t, v);

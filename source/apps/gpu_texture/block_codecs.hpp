@@ -48,6 +48,7 @@ struct EncodeOptions {
   bool luma_fit       = false;  // ETC2 guided: fit tables and modifiers on luma (else RGB)
   bool both_flips     = true;   // ETC2 guided: try both flips instead of the hinted one
   float planar_energy = 20.0f;  // ETC2 guided: try planar mode below this detail energy
+  bool eac_fast        = false;  // EAC alpha (ETC2 RGBA8): one multiplier and base per table
 };
 
 void bc1_encode_guided(const BlockPixels &px, const BlockHints &h, const EncodeOptions &o, uint8_t out[8]);
@@ -65,11 +66,13 @@ bool etc2_decode(const uint8_t in[8], uint8_t rgb[48]);
 // on endpoints within 1 of the block's range plus one least-squares round, and the 6-value
 // mode (with exact 0 and 255) where the block has 0 or 255; EAC tries every table with the
 // two multipliers and three base values around those that span the block's range.  (Wider
-// searches gained 0.2-0.3 dB of alpha for 2-3.5 times the time.)  The lowest sum of squared errors wins (the
-// first on ties).
+// searches gained 0.2-0.3 dB of alpha for 2-3.5 times the time.)  EAC fast: per table only
+// the multiplier that spans the range (rounded) and the base that centres it, about 2.5
+// times faster for 0.4-1 dB of alpha.  The lowest sum of squared errors wins (the first on
+// ties).
 void bc3_alpha_encode(const uint8_t a[16], uint8_t out[8]);
 void bc3_alpha_decode(const uint8_t in[8], uint8_t a[16]);
-void eac_alpha_encode(const uint8_t a[16], uint8_t out[8]);
+void eac_alpha_encode(const uint8_t a[16], uint8_t out[8], bool fast = false);
 void eac_alpha_decode(const uint8_t in[8], uint8_t a[16]);
 // A pixel's alpha on 8 bits: clamped to 0..255, rounded half up.
 uint8_t alpha8(float a);

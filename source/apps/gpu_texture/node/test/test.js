@@ -129,6 +129,27 @@ async function main() {
     });
   }
 
+  // eacFast: the tool's -eac_fast blocks, and not the default search's.
+  {
+    const s = streams.find((t) => t.name === 'ht_rgba');
+    if (!s) fail('no RGBA stream');
+    const ktx = path.join(tmp, `${s.name}_etc2a_fast.ktx`);
+    execFileSync(tool, ['-i', s.file, '-o', ktx, '-format', 'etc2a', '-eac_fast',
+                        ...(backend === 'cpu' ? [] : ['-gpu', '-backend', backend])], { stdio: 'ignore' });
+    const want = readKtx(ktx);
+    const fast = new Encoder({ format: 'etc2a', backend, eacFast: true });
+    const full = new Encoder({ format: 'etc2a', backend });
+    const cs = fs.readFileSync(s.file);
+    const [r, d] = await Promise.all([fast.encode(cs), full.encode(cs)]);
+    checks++;
+    r.mips.forEach((m, k) => {
+      if (Buffer.compare(m.data, want.mips[k]) !== 0) fail(`eacFast mip ${k}: blocks differ from the tool`);
+    });
+    if (Buffer.compare(r.mips[0].data, d.mips[0].data) === 0) fail('eacFast: same blocks as the default search');
+    fast.close();
+    full.close();
+  }
+
   // Kept buffers: some after an encode on a device; released now or after the running
   // encode; none with bufferPoolMB 0; blocks unchanged after a release.
   {

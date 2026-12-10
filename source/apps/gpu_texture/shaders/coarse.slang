@@ -36,7 +36,7 @@ struct CoarseParams {
   int x0, y0, x1, y1;    // gather: the band's region (absolute)
   int ox, oy;            // gather: texture origin of the mip (absolute)
   uint nc, ycc;
-  uint transformation, flags, refine, alpha;  // flags: 4 reference, 8 ETC2, 32 luma fit, 64 both flips;
+  uint transformation, flags, refine, alpha;  // flags: 4 reference, 8 ETC2, 32 luma fit, 64 both flips, 128 EAC fast;
                                              // alpha: its component (ll, scale, dc, u8), ~0u: none
   uint src_off, src_w, src_h, pad1;          // downsample / encode: source image
   uint dst_off, dst_w, dst_h, pad2;          // gather / downsample: destination image
@@ -192,7 +192,7 @@ void COARSE_ENTRY(uint3 id : SV_DispatchThreadID) {
   #if defined(ENC_ALPHA_BC3)
   uint2 ab = bc3_alpha_encode(a);
   #else
-  uint2 ab = eac_alpha_encode(a);
+  uint2 ab = eac_alpha_encode(a, (P.flags & 128) != 0);
   #endif
   blocks[blk_off + 4 * bi]     = ab.x;
   blocks[blk_off + 4 * bi + 1] = ab.y;

@@ -25,6 +25,11 @@ export interface EncoderOptions {
   /** Mips 1 and smaller. Default true. */
   mips?: boolean;
   /**
+   * 'etc2a' only: a faster EAC alpha search (one multiplier and base per table), about
+   * 2.5 times faster on the CPU for 0.4-1 dB less alpha PSNR. Default false.
+   */
+  eacFast?: boolean;
+  /**
    * The GPU device keeps the buffers of finished encodes for the next ones (no allocation
    * per image), up to this many MB (default 512, or $GPUTEX_BUFFER_POOL_MB); past it the
    * oldest are freed. 0: keep none.

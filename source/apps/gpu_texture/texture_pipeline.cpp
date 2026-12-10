@@ -47,7 +47,7 @@ void encode_block(const BlockPixels &px, const BlockHints &h, const PipelineOpti
     if (o.format == TexFormat::BC3)
       bc3_alpha_encode(a, out);
     else
-      eac_alpha_encode(a, out);
+      eac_alpha_encode(a, out, o.enc.eac_fast);
     out += 8;
   }
   if (!format_is_etc(o.format)) {

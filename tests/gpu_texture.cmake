@@ -8,7 +8,8 @@
 # gputex_verify_ll_*: also the LL bands, used as images (mips), against -reduce 1..3, for
 #   the layouts the pipeline supports.
 # gputex_{bc1,etc2}_*: the whole pipeline runs and writes a KTX file.
-# gputex_{bc3,etc2a}_*: the same with alpha, which must come out right (-expect_alpha_psnr).
+# gputex_{bc3,etc2a}_*: the same with alpha, which must come out right (-expect_alpha_psnr);
+#   gputex_etc2a_fast_*: with the fast EAC search.
 # gputex_reject_*: a layout the pipeline does not support fails cleanly.
 set(_GT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/conformance_data")
 foreach(_s ds0_ht_01_b11.j2k ds0_ht_06_b11.j2k ds1_ht_05_b11.j2k p1_05.j2k p1_06.j2k hifi_p1_02.j2k
@@ -39,6 +40,10 @@ foreach(_s gputex_rgba gputex_rgba_lossless gputex_grey_alpha)
              COMMAND open_htj2k_gputex -i ${_GT_DATA}/${_s}.j2c -format ${_f} -compare -expect_alpha_psnr 45
                      -o ${CMAKE_CURRENT_BINARY_DIR}/gputex_${_f}_${_s}.ktx)
   endforeach()
+  # The fast EAC search (-eac_fast).
+  add_test(NAME gputex_etc2a_fast_${_s}
+           COMMAND open_htj2k_gputex -i ${_GT_DATA}/${_s}.j2c -format etc2a -eac_fast -compare -expect_alpha_psnr 45
+                   -o ${CMAKE_CURRENT_BINARY_DIR}/gputex_etc2a_fast_${_s}.ktx)
 endforeach()
 # Tiles that do not start on multiples of 8 pixels: texture blocks would span tiles.
 add_test(NAME gputex_reject_unaligned_tiles
@@ -91,6 +96,10 @@ foreach(_bp IN LISTS _GT_BACKENDS)
           set_tests_properties(gputex_${_pfx}_fused_${_f}_${_s}_${_d} PROPERTIES SKIP_RETURN_CODE 77)
         endforeach()
       endforeach()
+      add_test(NAME gputex_${_pfx}_fused_etc2a_fast_${_s}
+               COMMAND open_htj2k_gputex -backend ${_be} -i ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/${_s}.j2c
+                       -format etc2a -eac_fast -gpu_verify_fused)
+      set_tests_properties(gputex_${_pfx}_fused_etc2a_fast_${_s} PROPERTIES SKIP_RETURN_CODE 77)
     endforeach()
     # The GPU HT block decoder (stage 2, shaders/ht_decode.slang) against the library's,
     # bit for bit, on every HT code-block: cleanup only, with SigProp and MagRef, the
