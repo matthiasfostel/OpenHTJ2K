@@ -146,9 +146,10 @@ void FusedPass::start(const open_htj2k::subband_tile_component &c0, uint8_t nl) 
   const size_t words = size_t{3} * pitch0_ * h0_ + size_t{3} * pitch1_ * (opt_.mips ? h1_ : 0);
   if (words > UINT32_MAX) throw std::runtime_error("image too large for 32-bit pixel offsets");
   pix_ = dev_.create_buffer(std::max<size_t>(words, 1) * 4, BufferKind::Storage);
-  // The mip 0 hints between the fused kernels: 5 floats per block (when the encoder uses them).
-  hint_ =
-      dev_.create_buffer(opt_.hints ? size_t{bw0_} * bh0_ * 5 * sizeof(float) : 16, BufferKind::Storage);
+  // The hints between the fused kernels, 5 floats per block (when the encoder uses them):
+  // those of mip 0, then those of mip 1.
+  hint_ = dev_.create_buffer(
+      opt_.hints ? (size_t{bw0_} * bh0_ + size_t{bw1_} * bh1_) * 5 * sizeof(float) : 16, BufferKind::Storage);
   images_  = dev_.create_buffer(std::max<size_t>(img, 1) * sizeof(float), BufferKind::Storage);
   started_ = true;
 }

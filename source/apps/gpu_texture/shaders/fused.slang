@@ -72,7 +72,7 @@ struct FusedParams {
 [[vk::binding(6, 0)]] RWStructuredBuffer<uint> pix;
 // The wavelet hints of the mip 0 blocks (flag 16), 5 floats per block (e_hl, e_lh, e_hh,
 // ll_step, e_chroma; see hints()), gathered by fused_region from the subband samples it
-// has loaded anyway, for fused_encode.
+// has loaded anyway, for fused_encode; then those of the mip 1 blocks (hint1_base()).
 [[vk::binding(7, 0)]] RWStructuredBuffer<float> hintbuf;
 
 import bc1;
@@ -84,11 +84,21 @@ static const int W1BASE = 1600;  // half-resolution window, <= 22 x 22 (512 floa
 groupshared float SW[2112];
 groupshared float HG[192];  // hints: mean |detail| one level down, per block and orientation
 groupshared float HE[320];  // hints: e_hl, e_lh, e_hh, ll_step, e_chroma per block (64 each)
+// Mip 1 hints of the region's 4 x 4 blocks: mean |detail| at nl - 1 (HF1) and nl - 2 (HG1)
+// per orientation and block, and e_hl, e_lh, e_hh, ll_step, e_chroma per block (16 each).
+groupshared float HF1[48];
+groupshared float HG1[48];
+groupshared float HE1[80];
 
 // The window synth() loaded last (absolute coordinates of SW[0], its size, the resolution's
 // extent), and the region, for the hints.
 static int g_sx0, g_sy0, g_sW, g_sH, g_u0, g_u1, g_v0, g_v1;
 static int g_rx0, g_ry0;
+static int g_m1x0, g_m1y0;  // the region's first mip 1 sample (resolution nl - 1)
+static bool g_hint1;        // gather the mip 1 hints too
+
+// Where the mip 1 hints start in hintbuf (after the mip 0 blocks').
+uint hint1_base() { return 5u * P.bw0 * ((P.h0 + 3u) / 4u); }
 
 static const float kAlpha = -1.586134342059924;
 static const float kBeta  = -0.052980118572961;
@@ -198,7 +208,52 @@ float ll_sw_clamped(PlaneDesc b, int x, int y) {
 //      the LL step of its LL plane;
 //   2: its level nl window: mean |b0|, added to HE with HG as hints() adds them;
 //   3: a chroma component's level nl window: the spread of its LL plane.
+// And hints(1, ...) for its mip 1 blocks, in the same steps (b1 is in the window of step 1;
+// b2 and the LL bands two levels down are read from the planes, as hints() reads them):
+//   1: mean |b1| (HF1) and |b2| (HG1) per orientation, and the LL step of llk1;
+//   2: HF1 and HG1 added to HE1 as hints() adds them;
+//   3: a chroma component's spread of llk1.
 void hint_gather(uint mode, CompParams cp, uint tid) {
+  hint_gather0(mode, cp, tid);
+  if (!g_hint1) return;
+  uint b  = tid % 16;
+  int ax = g_m1x0 + 4 * int(b % 4), ay = g_m1y0 + 4 * int(b / 4);
+  if (mode == 1) {
+    if (tid < 48) {
+      int o   = int(tid / 16);
+      int fx0 = (ax >> 1) - 1, fx1 = ((ax + 4) >> 1) + 1, fy0 = (ay >> 1) - 1, fy1 = ((ay + 4) >> 1) + 1;
+      HF1[tid] = mean_abs_sw(cp.b1[o], o, fx0, fx1, fy0, fy1);
+    } else if (tid >= 64 && tid < 112) {
+      int o    = int(tid - 64) / 16;
+      int gx0 = (ax >> 2) - 1, gx1 = (ax >> 2) + 2, gy0 = (ay >> 2) - 1, gy1 = (ay >> 2) + 2;
+      HG1[tid - 64] = mean_abs(cp.b2[o], gx0, gx1, gy0, gy1);
+    } else if (tid >= 128 && tid < 144) {
+      PlaneDesc L = cp.llk1;
+      float gl    = cp.gl1;
+      int lx = clamp(ax >> 2, L.x0, L.x1 - 1), ly = clamp(ay >> 2, L.y0, L.y1 - 1);
+      float v0 = fetch(L, lx, ly);
+      float m  = HE1[48 + b];
+      for (int dy = -1; dy <= 1; ++dy)
+        for (int dx = -1; dx <= 1; ++dx) m = max(m, abs(fetch_clamped(L, lx + dx, ly + dy) - v0) * cp.unit * gl);
+      HE1[48 + b] = m;
+    }
+  } else if (mode == 2) {
+    if (tid >= 192 && tid < 240) HE1[tid - 192] += 0.5 * cp.unit * (HF1[tid - 192] + HG1[tid - 192]);
+  } else if (tid >= 64 && tid < 80) {
+    PlaneDesc C = cp.llk1;
+    float gc    = cp.gl1;
+    float mn = 3.0e38, mx = -3.0e38;
+    for (int y = (ay >> 1) - 1; y < (ay >> 1) + 3; ++y)
+      for (int x = (ax >> 1) - 1; x < (ax >> 1) + 3; ++x) {
+        float v = fetch_clamped(C, x, y);
+        mn      = min(mn, v);
+        mx      = max(mx, v);
+      }
+    HE1[64 + b] = max(HE1[64 + b], (mx - mn) * cp.unit * gc);
+  }
+}
+
+void hint_gather0(uint mode, CompParams cp, uint tid) {
   uint blk = tid % 64;
   int ax = g_rx0 + 4 * int(blk % 8), ay = g_ry0 + 4 * int(blk / 8);
   if (mode == 1) {
@@ -412,6 +467,21 @@ Hints hints_mip0(uint bi) {
   return h;
 }
 
+// The hints of mip 1 block bi, as fused_region gathered them (hints(1, ...) of the block).
+Hints hints_mip1(uint bi) {
+  Hints h = { false, false, 0.0, 0.0, 0.0, 0.0, 0.0 };
+  if ((P.flags & 16) == 0 || int(P.nl) - 3 < 0) return h;
+  uint at    = hint1_base() + 5 * bi;
+  h.valid    = true;
+  h.e_hl     = hintbuf[at];
+  h.e_lh     = hintbuf[at + 1];
+  h.e_hh     = hintbuf[at + 2];
+  h.ll_step  = hintbuf[at + 3];
+  h.e_chroma = hintbuf[at + 4];
+  h.flat = (h.e_hl + h.e_lh + h.e_hh) < P.flat_thr && h.ll_step < P.flat_thr && h.e_chroma < P.flat_thr;
+  return h;
+}
+
 // Encodes a block in the selected format, as two words in file byte order.
 // fused_encode_bc1.slang and fused_encode_etc2.slang compile this file again with ENC_BC1 or
 // ENC_ETC2: an encode kernel with one encoder is smaller and needs fewer registers (with
@@ -459,7 +529,12 @@ void fused_region(uint3 gid : SV_GroupID, uint3 ltid : SV_GroupThreadID) {
   uint hmode0 = (P.flags & 18u) == 18u && int(P.nl) >= 2 ? 1u : 0u;
   g_rx0       = rx0;
   g_ry0       = ry0;
+  // The mip 1 hints too, where hints(1, ...) has its bands (nl >= 3) and there is a mip 1.
+  g_hint1     = hmode0 != 0 && int(P.nl) >= 3 && P.w1 > 0;
+  g_m1x0      = m1x0;
+  g_m1y0      = m1y0;
   for (int i = int(tid); i < 320; i += 256) HE[i] = 0.0;
+  if (tid < 80) HE1[tid] = 0.0;
   GroupMemoryBarrierWithGroupSync();
 
   for (uint c = 0; c < P.nc; ++c) {
@@ -525,6 +600,18 @@ void fused_region(uint3 gid : SV_GroupID, uint3 ltid : SV_GroupThreadID) {
     if (tx < txe && ty < tye) {
       uint bi = uint(ty / 4) * P.bw0 + uint(tx / 4);
       for (uint k = 0; k < 5; ++k) hintbuf[5 * bi + k] = HE[k * 64 + tid];
+    }
+  }
+  // The mip 1 hints, the blocks fused_encode encodes (as it finds them).
+  if (g_hint1 && tid >= 64 && tid < 80) {
+    uint t  = tid - 64;
+    int tx  = m1x0 - P.ox1 + 4 * int(t % 4);
+    int ty  = m1y0 - P.oy1 + 4 * int(t / 4);
+    int sxe = min(m1x1 - P.ox1, int(P.w1));
+    int sye = min(m1y1 - P.oy1, int(P.h1));
+    if (tx >= 0 && ty >= 0 && tx < sxe && ty < sye) {
+      uint at = hint1_base() + 5 * (uint(ty / 4) * P.bw1 + uint(tx / 4));
+      for (uint k = 0; k < 5; ++k) hintbuf[at + k] = HE1[k * 16 + t];
     }
   }
 }
@@ -602,7 +689,8 @@ void ENC_ENTRY(uint3 gid : SV_GroupID, uint3 ltid : SV_GroupThreadID) {
           p.b[i]     = rgb.z;
           p.y[i]     = 0.299 * rgb.x + 0.587 * rgb.y + 0.114 * rgb.z;
         }
-        uint2 blk = encode(p, hints(1, P.ox1 + tx, P.oy1 + ty));
+        uint bi1  = uint(ty / 4) * P.bw1 + uint(tx / 4);
+        uint2 blk = encode(p, hints_mip1(bi1));
         uint bi   = uint(ty / 4) * P.bw1 + uint(tx / 4);
         blocks[P.blk1 + 2 * bi]     = blk.x;
         blocks[P.blk1 + 2 * bi + 1] = blk.y;
