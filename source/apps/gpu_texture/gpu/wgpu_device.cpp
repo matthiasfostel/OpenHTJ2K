@@ -875,6 +875,17 @@ class WebGpuDevice final : public Device {
       }
       if (a == 0) continue;
       if (g0 == 0) g0 = a;
+      // Each command buffer's first and last timestamp: the uploads, then the batch's work.
+      uint64_t ua = 0, ub = 0, wa = 0, wb = 0;
+      for (const Span &s : spans_) {
+        if (s.batch != k || t[s.q1] < t[s.q0]) continue;
+        uint64_t &x = s.stage == GPU_STAGE_UPLOAD ? ua : wa, &y = s.stage == GPU_STAGE_UPLOAD ? ub : wb;
+        if (x == 0 || t[s.q0] < x) x = t[s.q0];
+        if (t[s.q1] > y) y = t[s.q1];
+      }
+      auto rel = [&](uint64_t v) { return v == 0 ? -1.0 : (static_cast<double>(v) - static_cast<double>(g0)) * 1e-6; };
+      std::fprintf(stderr, "            uploads %7.2f .. %7.2f  work %7.2f .. %7.2f\n", rel(ua), rel(ub), rel(wa),
+                   rel(wb));
       std::fprintf(stderr, "  batch %2u: submitted %7.2f (took %5.2f)  GPU %7.2f .. %7.2f ", k,
                    batches_[k].host_ms - h0, batches_[k].submit_ms,
                    (static_cast<double>(a) - static_cast<double>(g0)) * 1e-6,
