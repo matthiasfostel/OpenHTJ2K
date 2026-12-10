@@ -288,13 +288,15 @@ class WebGpuDevice final : public Device {
     if (offset + bytes > b.size) throw std::runtime_error("write_buffer out of range");
     if (offset % 4 != 0) throw std::runtime_error("WebGPU: write_buffer offset must be a multiple of 4");
     if (bytes == 0) return;
-    if (bytes % 4 == 0) {
-      p_.QueueWriteBuffer(queue_, b.buf, offset, src, bytes);
-    } else {
-      std::vector<uint8_t> tmp((bytes + 3) & ~size_t{3}, 0);
-      std::memcpy(tmp.data(), src, bytes);
-      if (offset + tmp.size() > b.size) throw std::runtime_error("write_buffer out of range");
-      p_.QueueWriteBuffer(queue_, b.buf, offset, tmp.data(), tmp.size());
+    // WebGPU writes multiples of 4 bytes: the aligned part goes straight from src, the last
+    // 1-3 bytes are padded with zeros (no copy of the whole buffer).
+    const size_t head = bytes & ~size_t{3}, tail = bytes - head;
+    if (head != 0) p_.QueueWriteBuffer(queue_, b.buf, offset, src, head);
+    if (tail != 0) {
+      if (offset + head + 4 > b.size) throw std::runtime_error("write_buffer out of range");
+      uint8_t pad[4] = {0, 0, 0, 0};
+      std::memcpy(pad, static_cast<const uint8_t *>(src) + head, tail);
+      p_.QueueWriteBuffer(queue_, b.buf, offset + head, pad, 4);
     }
   }
   void read_buffer(BufferId id, size_t offset, void *dst, size_t bytes) override {
