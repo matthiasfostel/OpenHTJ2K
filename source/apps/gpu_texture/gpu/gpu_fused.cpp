@@ -58,8 +58,11 @@ struct CoarseParams {
   uint32_t dst_off, dst_w, dst_h, pad2;
   uint32_t blk_off, bw, bh, pad3;
   float planar_energy, pad4, pad5, pad6;
+  // encode: the coarse mips of one dispatch, by workgroup z: {source image offset,
+  // width | height << 16, block word offset, blocks per row | per column << 16}.
+  uint32_t mips[16][4];
 };
-static_assert(sizeof(CoarseParams) == 256, "CoarseParams layout");
+static_assert(sizeof(CoarseParams) == 512, "CoarseParams layout");
 
 constexpr int32_t kRegion     = 32;
 constexpr size_t kFusedSlots  = 64;   // fused parameter slots per tile (dispatches of region rows)
@@ -92,7 +95,7 @@ FusedPass::FusedPass(Device &dev, const Options &opt) : dev_(dev), opt_(opt), ti
   downsample_                        = dev_.create_pipeline(kernel_coarse_downsample(), cl);
   encode_                            = dev_.create_pipeline(
       opt_.format == TexFormat::ETC2 ? kernel_coarse_encode_etc2() : kernel_coarse_encode_bc1(), cl);
-  cparams_ = dev_.create_buffer(dev_.uniform_alignment() * kCoarseSlots, BufferKind::Uniform);
+  cparams_ = dev_.create_buffer(coarse_slot_size() * kCoarseSlots, BufferKind::Uniform);
 }
 
 FusedPass::~FusedPass() {
@@ -397,9 +400,14 @@ BufferId FusedPass::tdata(uint16_t c) const {
   return tile_.data(c < n ? c : static_cast<uint16_t>(n - 1));
 }
 
+size_t FusedPass::coarse_slot_size() const {
+  const size_t a = dev_.uniform_alignment();
+  return (sizeof(CoarseParams) + a - 1) / a * a;
+}
+
 size_t FusedPass::coarse_slot() {
   if (cslot_ >= kCoarseSlots) throw std::runtime_error("too many coarse-mip dispatches in one batch");
-  return dev_.uniform_alignment() * cslot_++;
+  return coarse_slot_size() * cslot_++;
 }
 
 uint32_t FusedPass::coarse_flags() const {
@@ -451,40 +459,50 @@ void FusedPass::gather_coarse(uint16_t nc, bool ycc) {
 void FusedPass::finish() {
   if (!started_) throw std::runtime_error("no tile");
   cslot_ = 0;
-  for (uint32_t k = 2; k < num_mips_; ++k) {
-    const uint32_t w = std::max(1u, w0_ >> k), h = std::max(1u, h0_ >> k);
-    if (k > nl_) {
-      // Past the decomposition levels: box filtered from the mip before.
-      CoarseParams cp{};
-      cp.src_off      = static_cast<uint32_t>(img_off_[k - 1]);
-      cp.src_w        = std::max(1u, w0_ >> (k - 1));
-      cp.src_h        = std::max(1u, h0_ >> (k - 1));
-      cp.dst_off      = static_cast<uint32_t>(img_off_[k]);
-      cp.dst_w        = w;
-      cp.dst_h        = h;
-      const size_t at = coarse_slot();
-      dev_.write_buffer(cparams_, at, &cp, sizeof(cp));
-      dev_.set_stage(GPU_STAGE_COARSE);
-      dev_.dispatch(downsample_,
-                    {{0, cparams_, at, sizeof(cp)},
-                     {1, tdata(0), 0, 0},
-                     {2, tdata(1), 0, 0},
-                     {3, tdata(2), 0, 0},
-                     {4, images_, 0, 0},
-                     {5, blocks_, 0, 0}},
-                    (w + 15) / 16, (h + 15) / 16, 1);
-    }
+  // The mips past the decomposition levels, box filtered each from the one before (cheap).
+  for (uint32_t k = nl_ + 1; k < num_mips_; ++k) {
+    if (k < 2) continue;
     CoarseParams cp{};
-    cp.src_off       = static_cast<uint32_t>(img_off_[k]);
-    cp.src_w         = w;
-    cp.src_h         = h;
-    cp.blk_off       = static_cast<uint32_t>(blk_off_[k] / 4);
-    cp.bw            = (w + 3) / 4;
-    cp.bh            = (h + 3) / 4;
+    cp.src_off      = static_cast<uint32_t>(img_off_[k - 1]);
+    cp.src_w        = std::max(1u, w0_ >> (k - 1));
+    cp.src_h        = std::max(1u, h0_ >> (k - 1));
+    cp.dst_off      = static_cast<uint32_t>(img_off_[k]);
+    cp.dst_w        = std::max(1u, w0_ >> k);
+    cp.dst_h        = std::max(1u, h0_ >> k);
+    const size_t at = coarse_slot();
+    dev_.write_buffer(cparams_, at, &cp, sizeof(cp));
+    dev_.set_stage(GPU_STAGE_COARSE);
+    dev_.dispatch(downsample_,
+                  {{0, cparams_, at, sizeof(cp)},
+                   {1, tdata(0), 0, 0},
+                   {2, tdata(1), 0, 0},
+                   {3, tdata(2), 0, 0},
+                   {4, images_, 0, 0},
+                   {5, blocks_, 0, 0}},
+                  (cp.dst_w + 15) / 16, (cp.dst_h + 15) / 16, 1);
+  }
+  // Then every coarse mip's blocks in one dispatch (workgroup z: the mip).  One dispatch a
+  // mip took about one block's encoding time each (few waves, long per-block search: ETC2
+  // ~0.1 ms) one after the other.
+  if (num_mips_ > 2) {
+    if (num_mips_ - 2 > 16) throw std::runtime_error("more than 16 coarse mips (an image over 131072 pixels)");
+    CoarseParams cp{};
     cp.flags         = coarse_flags();
     cp.refine        = static_cast<uint32_t>(opt_.enc.refine_iters);
     cp.planar_energy = opt_.enc.planar_energy;
-    const size_t at  = coarse_slot();
+    uint32_t gx = 0, gy = 0;
+    for (uint32_t k = 2; k < num_mips_ && k - 2 < 16; ++k) {
+      const uint32_t w = std::max(1u, w0_ >> k), h = std::max(1u, h0_ >> k);
+      const uint32_t bw = (w + 3) / 4, bh = (h + 3) / 4;
+      uint32_t *m = cp.mips[k - 2];
+      m[0]        = static_cast<uint32_t>(img_off_[k]);
+      m[1]        = w | (h << 16);
+      m[2]        = static_cast<uint32_t>(blk_off_[k] / 4);
+      m[3]        = bw | (bh << 16);
+      gx          = std::max(gx, (bw + 7) / 8);
+      gy          = std::max(gy, (bh + 7) / 8);
+    }
+    const size_t at = coarse_slot();
     dev_.write_buffer(cparams_, at, &cp, sizeof(cp));
     dev_.set_stage(GPU_STAGE_COARSE);
     dev_.dispatch(encode_,
@@ -494,7 +512,7 @@ void FusedPass::finish() {
                    {3, tdata(2), 0, 0},
                    {4, images_, 0, 0},
                    {5, blocks_, 0, 0}},
-                  (cp.bw + 7) / 8, (cp.bh + 7) / 8, 1);
+                  gx, gy, std::min<uint32_t>(num_mips_ - 2, 16));
   }
   const auto t_wait = Clock::now();
   dev_.submit();

@@ -73,6 +73,7 @@ class FusedPass {
   size_t coarse_slot();
   BufferId tdata(uint16_t c) const;
   uint32_t coarse_flags() const;
+  size_t coarse_slot_size() const;
   Device &dev_;
   Options opt_;
   PipelineId fused_, fenc_, gather_, downsample_, encode_;

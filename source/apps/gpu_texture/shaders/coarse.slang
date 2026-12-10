@@ -38,6 +38,9 @@ struct CoarseParams {
   uint dst_off, dst_w, dst_h, pad2;          // gather / downsample: destination image
   uint blk_off, bw, bh, pad3;                // encode: blocks (word offset), blocks per row and column
   float planar_energy, pad4, pad5, pad6;
+  // encode: the coarse mips of one dispatch, by workgroup z: {source image offset,
+  // width | height << 16, block word offset, blocks per row | per column << 16}.
+  uint4 mips[16];
 };
 
 [[vk::binding(0, 0)]] ConstantBuffer<CoarseParams> P;
@@ -121,15 +124,18 @@ void coarse_downsample(uint3 id : SV_DispatchThreadID) {
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void COARSE_ENTRY(uint3 id : SV_DispatchThreadID) {
-  if (id.x >= P.bw || id.y >= P.bh) return;
+  uint4 m       = P.mips[id.z];
+  uint src_off  = m.x, src_w = m.y & 0xffffu, src_h = m.y >> 16;
+  uint blk_off  = m.z, bw = m.w & 0xffffu, bh = m.w >> 16;
+  if (id.x >= bw || id.y >= bh) return;
   BlockPx p;
   // Unrolled: the pixel arrays indexed by constants stay in registers (a loop index sends
   // them to scratch memory).
   [ForceUnroll]
   for (int i = 0; i < 16; ++i) {
-    uint x   = min(id.x * 4 + uint(i & 3), P.src_w - 1);
-    uint y   = min(id.y * 4 + uint(i >> 2), P.src_h - 1);
-    uint s   = P.src_off + (y * P.src_w + x) * 3;
+    uint x   = min(id.x * 4 + uint(i & 3), src_w - 1);
+    uint y   = min(id.y * 4 + uint(i >> 2), src_h - 1);
+    uint s   = src_off + (y * src_w + x) * 3;
     p.r[i]   = images[s];
     p.g[i]   = images[s + 1];
     p.b[i]   = images[s + 2];
@@ -146,7 +152,7 @@ void COARSE_ENTRY(uint3 id : SV_DispatchThreadID) {
 #if !defined(ENC_ETC2)
   if ((P.flags & 8) == 0) blk = ref ? bc1_encode_reference(p) : bc1_encode_guided(p, int(P.refine), false);
 #endif
-  uint bi                     = id.y * P.bw + id.x;
-  blocks[P.blk_off + 2 * bi]     = blk.x;
-  blocks[P.blk_off + 2 * bi + 1] = blk.y;
+  uint bi                     = id.y * bw + id.x;
+  blocks[blk_off + 2 * bi]     = blk.x;
+  blocks[blk_off + 2 * bi + 1] = blk.y;
 }
