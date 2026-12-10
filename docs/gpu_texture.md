@@ -295,6 +295,17 @@ The WebGPU mapping, as `wgpu_device.cpp` implements it:
   of 4, so the base level is rounded up. Block rows that are not a multiple of 256 bytes
   are copied one at a time.
 
+**Devices keep their pipelines and buffers between images.** `create_pipeline` returns the
+existing pipeline for the same kernel and binding layout. `destroy_buffer` keeps the buffer
+on the device once no submitted work uses it, and `create_buffer` hands out a kept buffer
+of the same kind that is large enough and at most a quarter larger. New buffers are
+allocated with their size rounded up to a step of 1/8 of its power of two, so a slightly
+larger next image still fits. On the 2048² mosaic the first image allocates 19 buffers and
+every later image none. Kept buffers count against `GPUTEX_BUFFER_POOL_MB` (default 512;
+the oldest are freed first), and `Device::release_unused_buffers()` frees them all. Kernels
+are bound to the size asked for, not the allocated one, and a buffer's contents are
+undefined when it is handed out, as with a new Vulkan buffer.
+
 **The tile buffer is split per component.** A single 4K tile with three components needs
 about 230 MB on the GPU. That is over WebGPU's 128 MB baseline for one storage binding,
 and over lavapipe's own Vulkan `maxStorageBufferRange` (128 MB): the Vulkan backend had been

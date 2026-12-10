@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -57,6 +58,68 @@ struct Binding {
       : slot(slot_), buffer(buffer_), offset(offset_), size(size_) {}
 };
 
+// The kept buffers of a device (see Device::create_buffer).  Backends allocate a buffer
+// with capacity(bytes), the size rounded up to a step of 1/8 of its power of two (so the
+// next image, a little larger, still fits), and keep their own handles in the buffer's slot.
+class BufferPool {
+ public:
+  BufferPool() {
+    const char *mb = std::getenv("GPUTEX_BUFFER_POOL_MB");
+    if (mb != nullptr && *mb != 0) limit_ = static_cast<size_t>(std::strtoull(mb, nullptr, 10)) << 20;
+  }
+  // bytes rounded up as described, but not past max_size unless bytes is.
+  static size_t capacity(size_t bytes, size_t max_size) {
+    size_t p = 256;
+    while (p < bytes) p <<= 1;
+    const size_t step = std::max<size_t>(p / 8, 256);
+    const size_t cap  = (bytes + step - 1) / step * step;
+    return cap > max_size ? std::max(bytes, max_size) : cap;
+  }
+  // A kept buffer of this kind with room for bytes and at most 1/4 more (+ 4 KB), the
+  // smallest; UINT32_MAX if there is none.
+  BufferId take(BufferKind kind, size_t bytes) {
+    size_t best = SIZE_MAX;
+    for (size_t i = 0; i < kept_.size(); ++i) {
+      const Kept &k = kept_[i];
+      if (k.kind != kind || k.cap < bytes || k.cap > bytes + bytes / 4 + 4096) continue;
+      if (best == SIZE_MAX || k.cap < kept_[best].cap) best = i;
+    }
+    if (best == SIZE_MAX) return UINT32_MAX;
+    const BufferId id = kept_[best].id;
+    bytes_ -= kept_[best].cap;
+    kept_.erase(kept_.begin() + static_cast<std::ptrdiff_t>(best));
+    return id;
+  }
+  // Keeps a buffer; returns those to free now (the oldest, past the limit).
+  std::vector<BufferId> put(BufferId id, BufferKind kind, size_t cap) {
+    kept_.push_back(Kept{id, kind, cap});
+    bytes_ += cap;
+    std::vector<BufferId> out;
+    while (bytes_ > limit_ && !kept_.empty()) {
+      out.push_back(kept_.front().id);
+      bytes_ -= kept_.front().cap;
+      kept_.erase(kept_.begin());
+    }
+    return out;
+  }
+  std::vector<BufferId> take_all() {
+    std::vector<BufferId> out;
+    for (const Kept &k : kept_) out.push_back(k.id);
+    kept_.clear();
+    bytes_ = 0;
+    return out;
+  }
+
+ private:
+  struct Kept {
+    BufferId id;
+    BufferKind kind;
+    size_t cap;
+  };
+  std::vector<Kept> kept_;
+  size_t bytes_ = 0, limit_ = size_t{512} << 20;
+};
+
 // Identifies a kernel's compiled code and a binding layout (the code is static data).
 inline std::string pipeline_key(const KernelCode &code, const std::vector<BindingKind> &layout) {
   std::string k(reinterpret_cast<const char *>(&code.data), sizeof(code.data));
@@ -92,8 +155,15 @@ class Device {
   virtual void reset_timing() {}
   virtual std::vector<double> stage_ms() const { return std::vector<double>(); }
 
+  // Buffers are pooled: destroy_buffer keeps the buffer on the device (once no submitted
+  // work uses it), and create_buffer hands out a kept one of the same kind that is large
+  // enough and not much larger, so a device converting image after image allocates (and,
+  // on WebGPU, zero-fills) its buffers once.  A buffer's contents are undefined when
+  // created, as before.  Kept buffers count against a limit (GPUTEX_BUFFER_POOL_MB,
+  // default 512 MB; the oldest go first); release_unused_buffers() frees them all.
   virtual BufferId create_buffer(size_t bytes, BufferKind kind)                       = 0;
   virtual void destroy_buffer(BufferId b)                                             = 0;
+  virtual void release_unused_buffers() {}
   virtual void write_buffer(BufferId b, size_t offset, const void *src, size_t bytes) = 0;
   virtual void read_buffer(BufferId b, size_t offset, void *dst, size_t bytes)        = 0;
   // write_buffer of rows rows of row_bytes each, src_stride bytes apart in src, to

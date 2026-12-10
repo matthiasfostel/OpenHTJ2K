@@ -297,11 +297,19 @@ class VulkanDevice final : public Device {
   }
 
   BufferId create_buffer(size_t bytes, BufferKind kind) override {
+    bytes                 = std::max<size_t>(bytes, 16);
+    const BufferId reused = pool_.take(kind, bytes);
+    if (reused != UINT32_MAX) {
+      bufs_[reused].size = bytes;
+      return reused;
+    }
     Buf b{};
-    b.size = std::max<size_t>(bytes, 16);
+    b.size = bytes;
+    b.kind = kind;
+    b.cap  = BufferPool::capacity(bytes, max_storage_binding());
     VkBufferCreateInfo bi{};
     bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    bi.size  = b.size;
+    bi.size  = b.cap;
     bi.usage = (kind == BufferKind::Uniform ? VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT
                                             : VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)
                | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
@@ -323,8 +331,7 @@ class VulkanDevice final : public Device {
         b.bar = true;  // else (out of that heap): the usual video memory, staged
         check(vkBindBufferMemory(device_, b.buf, b.mem, 0), "vkBindBufferMemory");
         check(vkMapMemory(device_, b.mem, 0, VK_WHOLE_SIZE, 0, &b.map), "vkMapMemory");
-        bufs_.push_back(b);
-        return static_cast<BufferId>(bufs_.size() - 1);
+        return add_buffer(b);
       }
     }
     if (kind == BufferKind::Storage) {
@@ -343,20 +350,39 @@ class VulkanDevice final : public Device {
     check(vkBindBufferMemory(device_, b.buf, b.mem, 0), "vkBindBufferMemory");
     if (!b.staged) check(vkMapMemory(device_, b.mem, 0, VK_WHOLE_SIZE, 0, &b.map), "vkMapMemory");
     if (kind == BufferKind::Storage && !b.staged && bar_force_) b.bar = true;
+    return add_buffer(b);
+  }
+  template <typename B>  // Buf, declared below
+  BufferId add_buffer(const B &b) {
+    for (size_t i = 0; i < bufs_.size(); ++i)
+      if (bufs_[i].buf == VK_NULL_HANDLE) {
+        bufs_[i] = b;
+        return static_cast<BufferId>(i);
+      }
     bufs_.push_back(b);
     return static_cast<BufferId>(bufs_.size() - 1);
   }
-  void destroy_buffer(BufferId id) override {
+  // Kept for later create_buffer calls once no work in flight may use it.
+  void keep(BufferId id) {
+    const Buf &b = bufs_.at(id);
+    for (BufferId f : pool_.put(id, b.kind, b.cap)) free_buffer(f);
+  }
+  void free_buffer(BufferId id) {
     Buf &b = bufs_.at(id);
-    if (b.buf != VK_NULL_HANDLE) {
-      if (!inflight_.empty()) {
-        dead_.push_back({b.buf, b.mem});  // work in flight may use it: after the wait
-      } else {
-        vkDestroyBuffer(device_, b.buf, nullptr);
-        vkFreeMemory(device_, b.mem, nullptr);
-      }
-      b = Buf{};
-    }
+    if (b.buf == VK_NULL_HANDLE) return;
+    vkDestroyBuffer(device_, b.buf, nullptr);
+    vkFreeMemory(device_, b.mem, nullptr);
+    b = Buf{};
+  }
+  void release_unused_buffers() override {
+    for (BufferId id : pool_.take_all()) free_buffer(id);
+  }
+  void destroy_buffer(BufferId id) override {
+    if (bufs_.at(id).buf == VK_NULL_HANDLE) return;
+    if (!inflight_.empty())
+      dead_.push_back(id);  // work in flight may use it: kept after the wait
+    else
+      keep(id);
   }
   // A write reaches the GPU before the next submit's commands (a mapped buffer: at once;
   // a staged one: by a copy that the submit runs first).
@@ -516,7 +542,7 @@ class VulkanDevice final : public Device {
       const Buf &buf            = bufs_.at(b.buffer);
       infos[i].buffer           = buf.buf;
       infos[i].offset           = b.offset;
-      infos[i].range            = b.size ? b.size : VK_WHOLE_SIZE;
+      infos[i].range            = b.size ? b.size : buf.size - b.offset;  // not the capacity
       writes[i].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
       writes[i].dstSet          = set;
       writes[i].dstBinding      = b.slot;
@@ -607,10 +633,7 @@ class VulkanDevice final : public Device {
     vkResetDescriptorPool(device_, dpool_, 0);
     q_used_  = 0;
     uq_next_ = 0;
-    for (const auto &d : dead_) {
-      vkDestroyBuffer(device_, d.first, nullptr);
-      vkFreeMemory(device_, d.second, nullptr);
-    }
+    for (BufferId id : dead_) keep(id);
     dead_.clear();
     recycle_stages();
   }
@@ -713,7 +736,9 @@ class VulkanDevice final : public Device {
     VkBuffer buf       = VK_NULL_HANDLE;
     VkDeviceMemory mem = VK_NULL_HANDLE;
     void *map          = nullptr;
-    size_t size        = 0;
+    size_t size        = 0;  // as asked for (bindings, range checks)
+    size_t cap         = 0;  // allocated
+    BufferKind kind    = BufferKind::Storage;
     bool staged        = false;  // not host-visible: written and read through staging buffers
     bool bar           = false;  // mapped video memory (resizable BAR): written directly, read via a copy
   };
@@ -996,7 +1021,8 @@ class VulkanDevice final : public Device {
       }
       for (VkFence f : free_fences_) vkDestroyFence(device_, f, nullptr);
       for (size_t i = 0; i < texs_.size(); ++i) destroy_texture(static_cast<TextureId>(i));
-      for (size_t i = 0; i < bufs_.size(); ++i) destroy_buffer(static_cast<BufferId>(i));
+      pool_.take_all();
+      for (size_t i = 0; i < bufs_.size(); ++i) free_buffer(static_cast<BufferId>(i));
       for (Pipe &p : pipes_) {
         vkDestroyPipeline(device_, p.pipe, nullptr);
         vkDestroyPipelineLayout(device_, p.layout, nullptr);
@@ -1052,7 +1078,8 @@ class VulkanDevice final : public Device {
   std::vector<InFlight> inflight_;
   std::vector<VkCommandBuffer> free_cmds_;
   std::vector<VkFence> free_fences_;
-  std::vector<std::pair<VkBuffer, VkDeviceMemory>> dead_;  // destroyed while in flight
+  std::vector<BufferId> dead_;  // destroyed while in flight
+  BufferPool pool_;  // destroyed while in flight
   std::vector<double> stage_ns_;
   std::vector<Buf> bufs_;
   std::vector<Pipe> pipes_;

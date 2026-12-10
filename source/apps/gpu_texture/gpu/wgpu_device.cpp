@@ -316,29 +316,41 @@ class WebGpuDevice final : public Device {
   size_t max_storage_binding() const override { return max_binding_; }
 
   BufferId create_buffer(size_t bytes, BufferKind kind) override {
+    bytes                 = std::max<size_t>((bytes + 3) & ~size_t{3}, 4);
+    const BufferId reused = pool_.take(kind, bytes);
+    if (reused != UINT32_MAX) {
+      bufs_[reused].size = bytes;
+      return reused;
+    }
     Buf b;
-    b.size                 = std::max<size_t>((bytes + 3) & ~size_t{3}, 4);
+    b.size                 = bytes;
+    b.kind                 = kind;
+    b.cap                  = (BufferPool::capacity(bytes, max_binding_) + 3) & ~size_t{3};
     WGPUBufferDescriptor d = WGPU_BUFFER_DESCRIPTOR_INIT;
-    d.size                 = b.size;
+    d.size                 = b.cap;
     d.usage                = kind == BufferKind::Uniform
                                  ? (WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst)
                                  : (WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst | WGPUBufferUsage_CopySrc);
     b.buf                  = p_.DeviceCreateBuffer(device_, &d);
     if (b.buf == nullptr) throw std::runtime_error("WebGPU: createBuffer failed");
     raise_errors("createBuffer");
+    for (size_t i = 0; i < bufs_.size(); ++i)
+      if (bufs_[i].buf == nullptr) {
+        bufs_[i] = b;
+        return static_cast<BufferId>(i);
+      }
     return put(bufs_, b);
   }
+  void release_unused_buffers() override {
+    for (BufferId id : pool_.take_all()) free_buffer(id);
+  }
   void destroy_buffer(BufferId id) override {
-    Buf &b = bufs_.at(id);
-    if (b.buf == nullptr) return;
-    // A buffer that recorded work uses stays alive until that work is submitted.
-    if (encoder_ != nullptr || upload_ != nullptr || inflight_) {
-      retired_.push_back(b.buf);
-    } else {
-      p_.BufferDestroy(b.buf);
-      p_.BufferRelease(b.buf);
-    }
-    b.buf = nullptr;
+    if (bufs_.at(id).buf == nullptr) return;
+    // A buffer that recorded or submitted work uses is kept once that work is done.
+    if (encoder_ != nullptr || upload_ != nullptr || inflight_)
+      retired_.push_back(id);
+    else
+      keep(id);
   }
   void write_buffer(BufferId id, size_t offset, const void *src, size_t bytes) override {
     Buf &b = bufs_.at(id);
@@ -492,7 +504,7 @@ class WebGpuDevice final : public Device {
       e[i].binding = bindings[i].slot;
       e[i].buffer  = b.buf;
       e[i].offset  = bindings[i].offset;
-      e[i].size    = bindings[i].size == 0 ? WGPU_WHOLE_SIZE : bindings[i].size;
+      e[i].size    = bindings[i].size != 0 ? bindings[i].size : b.size - bindings[i].offset;  // not the capacity
     }
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
     bgd.layout                  = p.bgl;
@@ -543,10 +555,7 @@ class WebGpuDevice final : public Device {
     wcb.callback                      = [](WGPUQueueWorkDoneStatus, void *, void *) {};
     wait(p_.QueueOnSubmittedWorkDone(queue_, wcb), "onSubmittedWorkDone");
     inflight_ = false;
-    for (WGPUBuffer b : retired_) {
-      p_.BufferDestroy(b);
-      p_.BufferRelease(b);
-    }
+    for (BufferId id : retired_) keep(id);
     retired_.clear();
     p_.InstanceProcessEvents(instance_);  // upload buffers mapped again
     if (timing_) collect_times();
@@ -642,9 +651,22 @@ class WebGpuDevice final : public Device {
 
  private:
   struct Buf {
-    WGPUBuffer buf = nullptr;
-    size_t size    = 0;
+    WGPUBuffer buf  = nullptr;
+    size_t size     = 0;  // as asked for (bindings, range checks), a multiple of 4
+    size_t cap      = 0;  // allocated
+    BufferKind kind = BufferKind::Storage;
   };
+  void keep(BufferId id) {
+    const Buf &b = bufs_.at(id);
+    for (BufferId f : pool_.put(id, b.kind, b.cap)) free_buffer(f);
+  }
+  void free_buffer(BufferId id) {
+    Buf &b = bufs_.at(id);
+    if (b.buf == nullptr) return;
+    p_.BufferDestroy(b.buf);
+    p_.BufferRelease(b.buf);
+    b = Buf{};
+  }
   struct Pipe {
     WGPUBindGroupLayout bgl   = nullptr;
     WGPUPipelineLayout layout = nullptr;
@@ -937,7 +959,6 @@ class WebGpuDevice final : public Device {
       if (queries_ != nullptr) p_.QuerySetRelease(queries_);
       if (resolved_ != nullptr) p_.BufferRelease(resolved_);
       if (times_ != nullptr) p_.BufferRelease(times_);
-      for (WGPUBuffer b : retired_) p_.BufferRelease(b);
       for (Buf &b : bufs_)
         if (b.buf != nullptr) p_.BufferRelease(b.buf);
       for (Tex &t : texs_)
@@ -973,7 +994,8 @@ class WebGpuDevice final : public Device {
   std::vector<Pipe> pipes_;
   std::map<std::string, PipelineId> pipe_ids_;  // create_pipeline's cache
   std::vector<Tex> texs_;
-  std::vector<WGPUBuffer> retired_;
+  std::vector<BufferId> retired_;  // destroyed while work may use them: kept after the wait
+  BufferPool pool_;
   bool inflight_ = false;  // flush() started work not waited for yet
   std::vector<std::string> toggle_names_;  // GPUTEX_WGPU_TOGGLES
   std::vector<const char *> toggle_ptrs_;
