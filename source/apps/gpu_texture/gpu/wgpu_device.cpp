@@ -225,14 +225,13 @@ class WebGpuDevice final : public Device {
                               WGPUFeatureName_TimestampQuery})
       if (p_.AdapterHasFeature(adapter_, f)) features.push_back(f);
     // Timestamps to the nanosecond, for -bench (Dawn rounds them by default).
-    static const char *const no_quantization[] = {"timestamp_quantization"};
-    WGPUDawnTogglesDescriptor toggles          = WGPU_DAWN_TOGGLES_DESCRIPTOR_INIT;
-    toggles.disabledToggleCount                = 1;
-    toggles.disabledToggles                    = no_quantization;
+    WGPUDawnTogglesDescriptor toggles = WGPU_DAWN_TOGGLES_DESCRIPTOR_INIT;
+    off_names_.push_back("timestamp_quantization");
     // Experiments with Dawn's toggles (unsafe: not for shipping):
-    //   GPUTEX_WGPU_TOGGLES=a,b,...  toggles to enable, e.g. disable_robustness,
-    //                                disable_workgroup_init,
-    //                                disable_polyfills_on_integer_div_and_mod
+    //   GPUTEX_WGPU_TOGGLES=a,-b,... toggles to enable (a) or disable (-b), e.g.
+    //                                disable_robustness, disable_workgroup_init,
+    //                                disable_polyfills_on_integer_div_and_mod,
+    //                                -lazy_clear_resource_on_first_use
     //   GPUTEX_WGPU_NO_ROBUSTNESS=1  shorthand for disable_robustness (WebGPU's bounds
     //                                checks on buffer accesses; a browser cannot turn them off)
     std::string list;
@@ -242,18 +241,25 @@ class WebGpuDevice final : public Device {
     for (size_t a = 0; a < list.size();) {
       size_t b = list.find(',', a);
       if (b == std::string::npos) b = list.size();
-      if (b > a) toggle_names_.push_back(list.substr(a, b - a));
+      if (b > a + 1 && list[a] == '-')
+        off_names_.push_back(list.substr(a + 1, b - a - 1));
+      else if (b > a)
+        toggle_names_.push_back(list.substr(a, b - a));
       a = b + 1;
     }
-    if (!toggle_names_.empty()) {
+    if (!toggle_names_.empty() || off_names_.size() > 1) {
       std::string shown;
       for (const std::string &t : toggle_names_) shown += (shown.empty() ? "" : ", ") + t;
+      for (size_t k = 1; k < off_names_.size(); ++k) shown += (shown.empty() ? "-" : ", -") + off_names_[k];
       name_ += " [" + shown + "]";
       toggle_names_.push_back("allow_unsafe_apis");
       for (const std::string &t : toggle_names_) toggle_ptrs_.push_back(t.c_str());
       toggles.enabledToggleCount = toggle_ptrs_.size();
       toggles.enabledToggles     = toggle_ptrs_.data();
     }
+    for (const std::string &t : off_names_) off_ptrs_.push_back(t.c_str());
+    toggles.disabledToggleCount = off_ptrs_.size();
+    toggles.disabledToggles     = off_ptrs_.data();
     WGPUDeviceDescriptor dd                 = WGPU_DEVICE_DESCRIPTOR_INIT;
     dd.nextInChain                          = &toggles.chain;
     dd.label                                = sv("open_htj2k_gputex");
@@ -898,6 +904,8 @@ class WebGpuDevice final : public Device {
   bool inflight_ = false;  // flush() started work not waited for yet
   std::vector<std::string> toggle_names_;  // GPUTEX_WGPU_TOGGLES
   std::vector<const char *> toggle_ptrs_;
+  std::vector<std::string> off_names_;  // toggles to disable
+  std::vector<const char *> off_ptrs_;
   // uploads
   WGPUCommandEncoder upload_ = nullptr;  // writes recorded since the last submit
   std::vector<std::unique_ptr<Chunk>> chunks_;
