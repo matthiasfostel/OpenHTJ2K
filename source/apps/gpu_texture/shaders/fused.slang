@@ -9,8 +9,10 @@
 //     half-resolution window gives mip 1 as well;
 //   - chroma components: one synthesis level from the full LL plane one level down;
 //   - the region's pixels of mips 0 and 1 kept in workgroup memory as fp16 pairs.
+//   - an alpha component (alpha formats) like a luma-like one, but out of the hints;
 // Output: the region's pixels of mips 0 and 1 (pix); fused_encode then writes the BC1 or
-// ETC2 blocks, and on request the RGB pixels of mips 0 and 1 as debug images.
+// ETC2 blocks (BC3 / ETC2 RGBA8: an alpha block first), and on request the RGB pixels of
+// mips 0 and 1 as debug images.
 //
 // Workgroup memory (WebGPU baseline: 16 KB): SW 2112 floats (synthesis scratch: extended
 // window <= 40 x 40, half-resolution window <= 22 x 22) = 8448 bytes.  256 invocations.
@@ -21,7 +23,7 @@ struct PlaneDesc {
   uint offset;
   int x0, y0, x1, y1;
   uint stride;
-  uint buf;  // which component buffer (data0, data1, data2) holds the plane
+  uint buf;  // which component buffer (data0 .. data3) holds the plane
   uint pad1;
 };
 
@@ -41,7 +43,7 @@ struct CompParams {
 };
 
 struct FusedParams {
-  CompParams comp[3];
+  CompParams comp[4];  // colour (nc), then alpha
   int U0, U1, V0, V1;          // resolution nl of the tile (absolute)
   int R1u0, R1u1, R1v0, R1v1;  // resolution nl - 1 of the tile
   int ox0, oy0, ox1, oy1;      // texture origins (absolute coordinates of texel 0) of mips 0 and 1
@@ -54,8 +56,12 @@ struct FusedParams {
   uint refine;                  // least-squares refinements of the guided encoder
   uint blk0, blk1, pitch0, pitch1;  // word offsets of the mip 0 and mip 1 blocks; pix: words per row
   float flat_thr, planar_energy;
-  uint nl, pad5;
+  uint nl;
+  uint alpha;  // the alpha component (its planes, comp[], pix), ~0u: none (alpha 255)
 };
+
+// Components synthesized: colour, then alpha.
+uint ncp() { return P.nc + (P.alpha != 0xffffffffu ? 1u : 0u); }
 
 [[vk::binding(0, 0)]] ConstantBuffer<FusedParams> P;
 // The tile's planes: one buffer per component (WebGPU caps the size of one binding;
@@ -74,9 +80,12 @@ struct FusedParams {
 // ll_step, e_chroma; see hints()), gathered by fused_region from the subband samples it
 // has loaded anyway, for fused_encode; then those of the mip 1 blocks (hint1_base()).
 [[vk::binding(7, 0)]] RWStructuredBuffer<float> hintbuf;
+// The alpha component's planes (of RGBA; grey + alpha has it in data1).
+[[vk::binding(8, 0)]] StructuredBuffer<float> data3;
 
 import bc1;
 import etc2;
+import alpha;
 
 static const int REGION = 32;
 static const int EXTMAX = 1600;  // (32 + 2 * 4)^2
@@ -117,7 +126,8 @@ float fetch(PlaneDesc b, int x, int y) {
   uint i = b.offset + uint(y - b.y0) * b.stride + uint(x - b.x0);
   if (b.buf == 0u) return data0[i];
   if (b.buf == 1u) return data1[i];
-  return data2[i];
+  if (b.buf == 2u) return data2[i];
+  return data3[i];
 }
 
 int margin() { return P.transformation == 0 ? 4 : 2; }
@@ -486,13 +496,55 @@ Hints hints_mip1(uint bi) {
 // fused_encode_bc1.slang and fused_encode_etc2.slang compile this file again with ENC_BC1 or
 // ENC_ETC2: an encode kernel with one encoder is smaller and needs fewer registers (with
 // both, the unrolled BC1 encoder slowed the ETC2 one down).
-#if defined(ENC_BC1)
+// fused_encode_bc3.slang and fused_encode_etc2a.slang add ENC_ALPHA_BC3 / ENC_ALPHA_EAC: an
+// alpha block before each colour block (4 words a block).
+#if defined(ENC_BC1) && defined(ENC_ALPHA_BC3)
+  #define ENC_ENTRY fused_encode_bc3
+#elif defined(ENC_ETC2) && defined(ENC_ALPHA_EAC)
+  #define ENC_ENTRY fused_encode_etc2a
+#elif defined(ENC_BC1)
   #define ENC_ENTRY fused_encode_bc1
 #elif defined(ENC_ETC2)
   #define ENC_ENTRY fused_encode_etc2
 #else
   #define ENC_ENTRY fused_encode
 #endif
+#if defined(ENC_ALPHA_BC3) || defined(ENC_ALPHA_EAC)
+static const uint BLOCK_WORDS = 4;
+#else
+static const uint BLOCK_WORDS = 2;
+#endif
+
+// The alpha block of 8-bit alpha (encode kernels with an alpha encoder).
+uint2 encode_alpha(uint a[16]) {
+#if defined(ENC_ALPHA_BC3)
+  return bc3_alpha_encode(a);
+#elif defined(ENC_ALPHA_EAC)
+  return eac_alpha_encode(a);
+#else
+  return uint2(0, 0);
+#endif
+}
+
+// A block's words: [the alpha block,] the colour block.
+void put_block(uint at, uint a[16], uint2 colour) {
+#if defined(ENC_ALPHA_BC3) || defined(ENC_ALPHA_EAC)
+  uint2 ab          = encode_alpha(a);
+  blocks[at]        = ab.x;
+  blocks[at + 1u]   = ab.y;
+  blocks[at + 2u]   = colour.x;
+  blocks[at + 3u]   = colour.y;
+#else
+  blocks[at]      = colour.x;
+  blocks[at + 1u] = colour.y;
+#endif
+}
+
+// A pixel's 8-bit alpha from pix (mip k, texture coordinates), or 255 without alpha.
+uint alpha_at(uint k, int x, int y) {
+  if (P.alpha == 0xffffffffu) return 255u;
+  return alpha8(pix_at(k, P.alpha, x, y) + P.comp[P.alpha].dc8);
+}
 uint2 encode(BlockPx p, Hints h) {
   bool ref = (P.flags & 4) != 0;
 #if !defined(ENC_BC1)
@@ -537,10 +589,12 @@ void fused_region(uint3 gid : SV_GroupID, uint3 ltid : SV_GroupThreadID) {
   if (tid < 80) HE1[tid] = 0.0;
   GroupMemoryBarrierWithGroupSync();
 
-  for (uint c = 0; c < P.nc; ++c) {
+  for (uint c = 0; c < ncp(); ++c) {
     CompParams cp = P.comp[c];
     int W, mx, my;
     Window none = {0, 0, 0};
+    // Alpha takes no part in the hints (they guide the colour encoder).
+    uint hm = c == P.alpha ? 0u : hmode0;
     if (cp.luma_like != 0) {
       // Level nl - 1: the half-resolution window the last level and mip 1 need.
       int lx0, lx1, ly0, ly1;
@@ -551,7 +605,7 @@ void fused_region(uint3 gid : SV_GroupID, uint3 ltid : SV_GroupThreadID) {
       ly0 = min(ly0, m1y0);
       ly1 = max(ly1, m1y1);
       synth(P.R1u0, P.R1u1, P.R1v0, P.R1v1, lx0, lx1, ly0, ly1, false, none, cp.llsrc, cp.b1[0], cp.b1[1],
-            cp.b1[2], ltid.xy, W, mx, my, hmode0 != 0 ? 1u : 0u, cp);
+            cp.b1[2], ltid.xy, W, mx, my, hm != 0 ? 1u : 0u, cp);
       Window lw = {lx0, ly0, lx1 - lx0};
       for (int idx = int(tid); idx < (lx1 - lx0) * (ly1 - ly0); idx += 256) {
         int k = idx / lw.w;
@@ -573,11 +627,11 @@ void fused_region(uint3 gid : SV_GroupID, uint3 ltid : SV_GroupThreadID) {
       }
       // Level nl from the half-resolution window.
       synth(P.U0, P.U1, P.V0, P.V1, rx0, rx1, ry0, ry1, true, lw, cp.llsrc, cp.b0[0], cp.b0[1], cp.b0[2],
-            ltid.xy, W, mx, my, hmode0 != 0 ? 2u : 0u, cp);
+            ltid.xy, W, mx, my, hm != 0 ? 2u : 0u, cp);
     } else {
       // Chroma: level nl from the full LL plane of resolution nl - 1.
       synth(P.U0, P.U1, P.V0, P.V1, rx0, rx1, ry0, ry1, false, none, cp.llsrc, cp.b0[0], cp.b0[1], cp.b0[2],
-            ltid.xy, W, mx, my, hmode0 != 0 ? 3u : 0u, cp);
+            ltid.xy, W, mx, my, hm != 0 ? 3u : 0u, cp);
     }
     // Mip 0 pixels of this component (fp16 pairs, 32 x 32), to pix.
     for (int p = int(tid); p < 512; p += 256) {
@@ -643,10 +697,12 @@ void ENC_ENTRY(uint3 gid : SV_GroupID, uint3 ltid : SV_GroupThreadID) {
       int tye = min(ry1 - P.oy0, int(P.h0));
       if (tx < txe && ty < tye) {
         BlockPx p;
+        uint a[16];
         [ForceUnroll]
         for (int i = 0; i < 16; ++i) {
           int px   = min(tx + (i & 3), txe - 1);  // texture coordinates, edges replicated
           int py   = min(ty + (i >> 2), tye - 1);
+          a[i]     = BLOCK_WORDS == 4 ? alpha_at(0, px, py) : 255u;
           float3 v = float3(pix_at(0, 0, px, py), 0, 0);
           if (P.nc > 1) {
             v.y = pix_at(0, 1, px, py);
@@ -660,8 +716,7 @@ void ENC_ENTRY(uint3 gid : SV_GroupID, uint3 ltid : SV_GroupThreadID) {
         }
         uint bi   = uint(ty / 4) * P.bw0 + uint(tx / 4);
         uint2 blk = encode(p, hints_mip0(bi));
-        blocks[P.blk0 + 2 * bi]     = blk.x;
-        blocks[P.blk0 + 2 * bi + 1] = blk.y;
+        put_block(P.blk0 + BLOCK_WORDS * bi, a, blk);
       }
     } else if (tid < 16) {
       uint t  = tid;
@@ -671,10 +726,12 @@ void ENC_ENTRY(uint3 gid : SV_GroupID, uint3 ltid : SV_GroupThreadID) {
       int sye = min(m1y1 - P.oy1, int(P.h1));
       if (tx < sxe && ty < sye) {
         BlockPx p;
+        uint a[16];
         [ForceUnroll]
         for (int i = 0; i < 16; ++i) {
           int x    = min(tx + (i & 3), sxe - 1) + P.ox1;  // absolute, edges replicated
           int y    = min(ty + (i >> 2), sye - 1) + P.oy1;
+          a[i]     = BLOCK_WORDS == 4 ? alpha_at(1, x - P.ox1, y - P.oy1) : 255u;
           float3 v = float3(0, 0, 0);
           for (uint c = 0; c < P.nc; ++c) {
             CompParams cp = P.comp[c];
@@ -691,9 +748,7 @@ void ENC_ENTRY(uint3 gid : SV_GroupID, uint3 ltid : SV_GroupThreadID) {
         }
         uint bi1  = uint(ty / 4) * P.bw1 + uint(tx / 4);
         uint2 blk = encode(p, hints_mip1(bi1));
-        uint bi   = uint(ty / 4) * P.bw1 + uint(tx / 4);
-        blocks[P.blk1 + 2 * bi]     = blk.x;
-        blocks[P.blk1 + 2 * bi + 1] = blk.y;
+        put_block(P.blk1 + BLOCK_WORDS * bi1, a, blk);
       }
     }
   }

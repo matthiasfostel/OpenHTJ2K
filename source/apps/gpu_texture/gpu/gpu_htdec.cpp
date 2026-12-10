@@ -63,7 +63,7 @@ void GpuHtDecoder::decode(const open_htj2k::subband_tile &t, const GpuTile &tile
   std::vector<Job> jobs;
   jobs.reserve(t.ht_blocks.size());
   // Groups g = 3 k + kind: the blocks of components 3 k .. 3 k + 2 (the kernel binds three
-  // plane buffers; the pipeline has at most 3 components, checks may have more), by the
+  // plane buffers; the pipeline has at most 4: colour and alpha), by the
   // kernel that decodes them, the one with the least workgroup memory that can: 0 blocks
   // of at most 64 x 64 samples with the cleanup pass only, 1 other blocks of at most
   // 64 x 64 samples, 2 larger blocks.  A group is one dispatch, and the dispatches may

@@ -127,7 +127,16 @@ std::string str(WGPUStringView v) {
 }
 
 WGPUTextureFormat wgpu_format(BlockFormat f) {
-  return f == BlockFormat::BC1_RGB ? WGPUTextureFormat_BC1RGBAUnorm : WGPUTextureFormat_ETC2RGB8Unorm;
+  switch (f) {
+    case BlockFormat::BC1_RGB:
+      return WGPUTextureFormat_BC1RGBAUnorm;
+    case BlockFormat::BC3_RGBA:
+      return WGPUTextureFormat_BC3RGBAUnorm;
+    case BlockFormat::ETC2_RGBA8:
+      return WGPUTextureFormat_ETC2RGBA8Unorm;
+    default:
+      return WGPUTextureFormat_ETC2RGB8Unorm;
+  }
 }
 
 class WebGpuDevice final : public Device {
@@ -593,8 +602,8 @@ class WebGpuDevice final : public Device {
   }
 
   bool supports(BlockFormat f) const override {
-    return p_.DeviceHasFeature(device_, f == BlockFormat::BC1_RGB ? WGPUFeatureName_TextureCompressionBC
-                                                                  : WGPUFeatureName_TextureCompressionETC2);
+    return p_.DeviceHasFeature(device_, block_format_is_bc(f) ? WGPUFeatureName_TextureCompressionBC
+                                                               : WGPUFeatureName_TextureCompressionETC2);
   }
 
   TextureId create_texture(BlockFormat f, uint32_t width, uint32_t height, uint32_t mips) override {
@@ -602,6 +611,7 @@ class WebGpuDevice final : public Device {
     Tex t;
     t.width                 = width;
     t.height                = height;
+    t.block_bytes           = block_format_bytes(f);
     WGPUTextureDescriptor d = WGPU_TEXTURE_DESCRIPTOR_INIT;
     d.usage                 = WGPUTextureUsage_CopyDst | WGPUTextureUsage_TextureBinding;
     d.dimension             = WGPUTextureDimension_2D;
@@ -624,7 +634,7 @@ class WebGpuDevice final : public Device {
     const Tex &t       = texs_.at(dst);
     const uint32_t bw  = (std::max(1u, t.width >> mip) + 3) / 4;
     const uint32_t bh  = (std::max(1u, t.height >> mip) + 3) / 4;
-    const uint32_t row = bw * 8;
+    const uint32_t row = bw * t.block_bytes;
     begin_encoder();
     time_segment();
     end_pass();
@@ -679,6 +689,7 @@ class WebGpuDevice final : public Device {
   struct Tex {
     WGPUTexture tex = nullptr;
     uint32_t width = 0, height = 0;
+    uint32_t block_bytes = 8;
   };
   template <typename T>
   static uint32_t put(std::vector<T> &v, const T &x) {

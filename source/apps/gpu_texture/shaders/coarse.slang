@@ -12,28 +12,32 @@
 //                      coarse_encode_etc2.slang compile it with one encoder each
 //                      (coarse_encode_bc1, coarse_encode_etc2): with both, the ETC2 path
 //                      paid the registers of the unrolled BC1 encoder
-// Images are float RGB (0..255) in the images buffer; they are 1/16 of the pixels and less.
+// Images are float RGBA (0..255; alpha 255 without an alpha component) in the images
+// buffer; they are 1/16 of the pixels and less.  coarse_encode_bc3.slang and
+// coarse_encode_etc2a.slang add an alpha block before each colour block.
 
 import bc1;
 import etc2;
+import alpha;
 
 struct PlaneDesc {
   uint offset;
   int x0, y0, x1, y1;
   uint stride;
-  uint buf;  // which component buffer (data0, data1, data2) holds the plane
+  uint buf;  // which component buffer (data0 .. data3) holds the plane
   uint pad1;
 };
 
 struct CoarseParams {
-  PlaneDesc ll[3];       // gather: the LL band of each component
+  PlaneDesc ll[4];       // gather: the LL band of each component (colour, then alpha)
   float4 scale;          // gather: coefficient -> sample units, LL gain included
   float4 dc;             // gather: DC offsets (sample units)
   float4 u8;             // gather: sample -> 0..255 scale
   int x0, y0, x1, y1;    // gather: the band's region (absolute)
   int ox, oy;            // gather: texture origin of the mip (absolute)
   uint nc, ycc;
-  uint transformation, flags, refine, pad0;  // flags: 4 reference, 8 ETC2, 32 luma fit, 64 both flips
+  uint transformation, flags, refine, alpha;  // flags: 4 reference, 8 ETC2, 32 luma fit, 64 both flips;
+                                             // alpha: its component (ll, scale, dc, u8), ~0u: none
   uint src_off, src_w, src_h, pad1;          // downsample / encode: source image
   uint dst_off, dst_w, dst_h, pad2;          // gather / downsample: destination image
   uint blk_off, bw, bh, hint2;               // encode: ...; where mip 2's hints start in hintbuf (~0u: none)
@@ -53,13 +57,18 @@ struct CoarseParams {
 [[vk::binding(5, 0)]] RWStructuredBuffer<uint> blocks;
 // The wavelet hints of mip 2's blocks (coarse_hints.slang), 5 floats per block.
 [[vk::binding(6, 0)]] RWStructuredBuffer<float> hintbuf;
+// The alpha component's planes (of RGBA; grey + alpha has it in data1).
+[[vk::binding(7, 0)]] StructuredBuffer<float> data3;
 
 float fetch(PlaneDesc b, int x, int y) {
   uint i = b.offset + uint(y - b.y0) * b.stride + uint(x - b.x0);
   if (b.buf == 0u) return data0[i];
   if (b.buf == 1u) return data1[i];
-  return data2[i];
+  if (b.buf == 2u) return data2[i];
+  return data3[i];
 }
+
+float comp4(float4 v, uint c) { return c == 0u ? v.x : c == 1u ? v.y : c == 2u ? v.z : v.w; }
 
 [shader("compute")]
 [numthreads(16, 16, 1)]
@@ -92,30 +101,39 @@ void coarse_gather(uint3 id : SV_DispatchThreadID) {
     }
     rgb = float3((a + P.dc.x) * P.u8.x, (b + P.dc.y) * P.u8.y, (c + P.dc.z) * P.u8.z);
   }
-  uint o         = P.dst_off + (uint(ty) * P.dst_w + uint(tx)) * 3;
+  float a = 255.0;
+  if (P.alpha != 0xffffffffu)
+    a = (fetch(P.ll[P.alpha], x, y) * comp4(P.scale, P.alpha) + comp4(P.dc, P.alpha)) * comp4(P.u8, P.alpha);
+  uint o         = P.dst_off + (uint(ty) * P.dst_w + uint(tx)) * 4;
   images[o]      = rgb.x;
   images[o + 1]  = rgb.y;
   images[o + 2]  = rgb.z;
+  images[o + 3]  = a;
 }
 
 [shader("compute")]
 [numthreads(16, 16, 1)]
 void coarse_downsample(uint3 id : SV_DispatchThreadID) {
   if (id.x >= P.dst_w || id.y >= P.dst_h) return;
-  float3 acc = float3(0, 0, 0);
+  float4 acc = float4(0, 0, 0, 0);
   for (uint j = 0; j < 2; ++j)
     for (uint i = 0; i < 2; ++i) {
       uint sx = min(2 * id.x + i, P.src_w - 1), sy = min(2 * id.y + j, P.src_h - 1);
-      uint s  = P.src_off + (sy * P.src_w + sx) * 3;
-      acc += float3(images[s], images[s + 1], images[s + 2]);
+      uint s  = P.src_off + (sy * P.src_w + sx) * 4;
+      acc += float4(images[s], images[s + 1], images[s + 2], images[s + 3]);
     }
-  uint o        = P.dst_off + (id.y * P.dst_w + id.x) * 3;
+  uint o        = P.dst_off + (id.y * P.dst_w + id.x) * 4;
   images[o]     = acc.x * 0.25;
   images[o + 1] = acc.y * 0.25;
   images[o + 2] = acc.z * 0.25;
+  images[o + 3] = acc.w * 0.25;
 }
 
-#if defined(ENC_BC1)
+#if defined(ENC_BC1) && defined(ENC_ALPHA_BC3)
+  #define COARSE_ENTRY coarse_encode_bc3
+#elif defined(ENC_ETC2) && defined(ENC_ALPHA_EAC)
+  #define COARSE_ENTRY coarse_encode_etc2a
+#elif defined(ENC_BC1)
   #define COARSE_ENTRY coarse_encode_bc1
 #elif defined(ENC_ETC2)
   #define COARSE_ENTRY coarse_encode_etc2
@@ -131,17 +149,19 @@ void COARSE_ENTRY(uint3 id : SV_DispatchThreadID) {
   uint blk_off  = m.z, bw = m.w & 0xffffu, bh = m.w >> 16;
   if (id.x >= bw || id.y >= bh) return;
   BlockPx p;
+  uint a[16];
   // Unrolled: the pixel arrays indexed by constants stay in registers (a loop index sends
   // them to scratch memory).
   [ForceUnroll]
   for (int i = 0; i < 16; ++i) {
     uint x   = min(id.x * 4 + uint(i & 3), src_w - 1);
     uint y   = min(id.y * 4 + uint(i >> 2), src_h - 1);
-    uint s   = src_off + (y * src_w + x) * 3;
+    uint s   = src_off + (y * src_w + x) * 4;
     p.r[i]   = images[s];
     p.g[i]   = images[s + 1];
     p.b[i]   = images[s + 2];
     p.y[i]   = 0.299 * p.r[i] + 0.587 * p.g[i] + 0.114 * p.b[i];
+    a[i]     = alpha8(images[s + 3]);
   }
   bool ref  = (P.flags & 4) != 0;
   uint2 blk = uint2(0, 0);
@@ -167,7 +187,19 @@ void COARSE_ENTRY(uint3 id : SV_DispatchThreadID) {
 #if !defined(ENC_ETC2)
   if ((P.flags & 8) == 0) blk = ref ? bc1_encode_reference(p) : bc1_encode_guided(p, int(P.refine), hv && flat);
 #endif
-  uint bi                     = id.y * bw + id.x;
+  uint bi = id.y * bw + id.x;
+#if defined(ENC_ALPHA_BC3) || defined(ENC_ALPHA_EAC)
+  #if defined(ENC_ALPHA_BC3)
+  uint2 ab = bc3_alpha_encode(a);
+  #else
+  uint2 ab = eac_alpha_encode(a);
+  #endif
+  blocks[blk_off + 4 * bi]     = ab.x;
+  blocks[blk_off + 4 * bi + 1] = ab.y;
+  blocks[blk_off + 4 * bi + 2] = blk.x;
+  blocks[blk_off + 4 * bi + 3] = blk.y;
+#else
   blocks[blk_off + 2 * bi]     = blk.x;
   blocks[blk_off + 2 * bi + 1] = blk.y;
+#endif
 }

@@ -39,8 +39,18 @@ using RgbF = RgbImage;
 
 inline uint32_t blocks_of(uint32_t n) { return (n + 3) / 4; }
 
-void encode_block(const BlockPixels &px, const BlockHints &h, const PipelineOptions &o, uint8_t out[8]) {
-  if (o.format == TexFormat::BC1) {
+// One block, block_bytes(o.format) bytes: with alpha, the alpha block then the colour block.
+void encode_block(const BlockPixels &px, const BlockHints &h, const PipelineOptions &o, uint8_t *out) {
+  if (format_has_alpha(o.format)) {
+    uint8_t a[16];
+    for (int i = 0; i < 16; ++i) a[i] = alpha8(px.a[i]);
+    if (o.format == TexFormat::BC3)
+      bc3_alpha_encode(a, out);
+    else
+      eac_alpha_encode(a, out);
+    out += 8;
+  }
+  if (!format_is_etc(o.format)) {
     if (o.guided)
       bc1_encode_guided(px, h, o.enc, out);
     else
@@ -60,7 +70,8 @@ void encode_rgbf(const RgbF &img, const PipelineOptions &o, MipLevel &m,
   m.width           = img.w;
   m.height          = img.h;
   const uint32_t bw = blocks_of(img.w), bh = blocks_of(img.h);
-  m.blocks.assign(static_cast<size_t>(bw) * bh * 8, 0);
+  const size_t bb = block_bytes(o.format);
+  m.blocks.assign(static_cast<size_t>(bw) * bh * bb, 0);
   const BlockHints none;
   for (uint32_t by = 0; by < bh; ++by)
     for (uint32_t bx = 0; bx < bw; ++bx) {
@@ -73,9 +84,10 @@ void encode_rgbf(const RgbF &img, const PipelineOptions &o, MipLevel &m,
         px.g[i]          = p[1];
         px.b[i]          = p[2];
         px.y[i]          = luma(p[0], p[1], p[2]);
+        px.a[i]          = p[3];
       }
       const size_t bi = static_cast<size_t>(by) * bw + bx;
-      encode_block(px, hints != nullptr && bi < hints->size() ? (*hints)[bi] : none, o, &m.blocks[bi * 8]);
+      encode_block(px, hints != nullptr && bi < hints->size() ? (*hints)[bi] : none, o, &m.blocks[bi * bb]);
     }
 }
 
@@ -84,14 +96,14 @@ RgbF downsample(const RgbF &s) {
   d.init(std::max(1u, s.w / 2), std::max(1u, s.h / 2));
   for (uint32_t y = 0; y < d.h; ++y)
     for (uint32_t x = 0; x < d.w; ++x) {
-      float acc[3] = {0, 0, 0};
+      float acc[4] = {0, 0, 0, 0};
       for (uint32_t j = 0; j < 2; ++j)
         for (uint32_t i = 0; i < 2; ++i) {
           const float *p = s.px(std::min(2 * x + i, s.w - 1), std::min(2 * y + j, s.h - 1));
-          for (int k = 0; k < 3; ++k) acc[k] += p[k];
+          for (int k = 0; k < 4; ++k) acc[k] += p[k];
         }
       float *q = d.px(x, y);
-      for (int k = 0; k < 3; ++k) q[k] = acc[k] * 0.25f;
+      for (int k = 0; k < 4; ++k) q[k] = acc[k] * 0.25f;
     }
   return d;
 }
@@ -115,7 +127,10 @@ struct Pipeline {
   const PipelineOptions &o;
   TextureResult &res;
   bool ycc            = false;
-  uint16_t nc         = 0;
+  uint16_t nc         = 0;   // colour components (1 or 3)
+  int alpha           = -1;  // the alpha component (alpha formats), or none
+  uint16_t ncp() const { return static_cast<uint16_t>(nc + (alpha >= 0 ? 1 : 0)); }  // components used
+  size_t bb           = 8;   // bytes per block
   uint8_t nl_expected = 0;
   uint32_t num_mips   = 1;
   std::vector<uint32_t> mip_w, mip_h;
@@ -147,7 +162,7 @@ struct Pipeline {
       MipLevel &m = res.mips[k];
       m.width     = std::max(1u, width >> k);
       m.height    = std::max(1u, height >> k);
-      m.blocks.assign(static_cast<size_t>(blocks_of(m.width)) * blocks_of(m.height) * 8, 0);
+      m.blocks.assign(static_cast<size_t>(blocks_of(m.width)) * blocks_of(m.height) * bb, 0);
       if (k >= 2) deferred[k].init(m.width, m.height);
     }
     if (num_mips > 2) hints2.assign(static_cast<size_t>(blocks_of(res.mips[2].width)) * blocks_of(res.mips[2].height), BlockHints());
@@ -158,8 +173,13 @@ struct Pipeline {
     }
   }
 
-  // Luma-like components (synthesized to full resolution in the fused stage).
-  bool luma_like(uint16_t c) const { return !ycc || c == 0; }
+  // Luma-like components (synthesized to full resolution in the fused stage): alpha too.
+  bool luma_like(uint16_t c) const { return !ycc || c == 0 || static_cast<int>(c) == alpha; }
+  // The alpha component's value (normalized sample) on the 0..255 scale.
+  float to_alpha(const TileComp *tc, float v) const {
+    const TileComp &a = tc[static_cast<size_t>(alpha)];
+    return (v * a.to_sample() + a.dc()) * a.to_unorm8();
+  }
 
   // Coefficient values (decoder units) of the components -> RGB on the 0..255 scale.
   void to_rgb(const TileComp *tc, const float *v, float rgb[3]) const {
@@ -235,12 +255,13 @@ struct Pipeline {
 
   void tile(const subband_tile &t) {
     const auto t0 = Clock::now();
-    if (t.components.size() < nc) throw std::runtime_error("tile without all components");
-    TileComp tc[3] = {};
-    for (uint16_t c = 0; c < nc; ++c) tc[c].tc = &t.components[c];
+    const uint16_t np = ncp();
+    if (t.components.size() < np) throw std::runtime_error("tile without all components");
+    TileComp tc[4] = {};
+    for (uint16_t c = 0; c < np; ++c) tc[c].tc = &t.components[c];
     const uint8_t nl = tc[0].nl();
     if (nl < 2) throw std::runtime_error("the pipeline needs at least 2 decomposition levels");
-    for (uint16_t c = 1; c < nc; ++c) {
+    for (uint16_t c = 1; c < np; ++c) {
       if (tc[c].nl() != nl || tc[c].transformation() != tc[0].transformation())
         throw std::runtime_error("components differ in their decomposition levels or wavelet");
       for (uint8_t r = 0; r <= nl; ++r)
@@ -268,8 +289,8 @@ struct Pipeline {
 
     // ---- Stage 3: coarse synthesis, full planes ----------------------------------
     // Luma-like components up to resolution nl - 2, chroma up to nl - 1.
-    std::vector<std::vector<Plane>> planes(nc);
-    for (uint16_t c = 0; c < nc; ++c) {
+    std::vector<std::vector<Plane>> planes(np);
+    for (uint16_t c = 0; c < np; ++c) {
       const uint8_t top = luma_like(c) ? static_cast<uint8_t>(nl - 2) : static_cast<uint8_t>(nl - 1);
       planes[c].reserve(top + 1u);
       {
@@ -296,7 +317,9 @@ struct Pipeline {
           if (tx < 0 || static_cast<uint32_t>(tx) >= img.w) continue;
           float v[3] = {0, 0, 0};
           for (uint16_t c = 0; c < nc; ++c) v[c] = gk * planes[c][r].at(x, y);
-          to_rgb(tc, v, img.px(static_cast<uint32_t>(tx), static_cast<uint32_t>(ty)));
+          float *q = img.px(static_cast<uint32_t>(tx), static_cast<uint32_t>(ty));
+          to_rgb(tc, v, q);
+          if (alpha >= 0) q[3] = to_alpha(tc, gk * planes[static_cast<size_t>(alpha)][r].at(x, y));
         }
       }
     }
@@ -342,7 +365,7 @@ struct Pipeline {
         const int32_t m1y1 = (ry1 == V1) ? tc[0].v1(R1) : tc[0].v0(R1) + (ry0 - V0 + 32) / 2;
 
         // Luma-like components: two synthesis levels with a halo.
-        Plane full[3], half[3];
+        Plane full[4], half[4];
         int32_t lx0, lx1, ly0, ly1;
         ll_range_for(U0, U1, rx0, rx1, tr, lx0, lx1);
         ll_range_for(V0, V1, ry0, ry1, tr, ly0, ly1);
@@ -350,7 +373,7 @@ struct Pipeline {
         lx1 = std::max(lx1, m1x1);
         ly0 = std::min(ly0, m1y0);
         ly1 = std::max(ly1, m1y1);
-        for (uint16_t c = 0; c < nc; ++c) {
+        for (uint16_t c = 0; c < np; ++c) {
           if (!luma_like(c)) continue;
           half[c] = tc[c].synth(R1, planes[c][nl - 2u].ref(), lx0, lx1, ly0, ly1);
           full[c] = tc[c].synth(R0, half[c].ref(), rx0, rx1, ry0, ry1);
@@ -377,7 +400,7 @@ struct Pipeline {
           }
           if (chroma_synth) {
             ++res.stats.regions_chroma_synth;
-            for (uint16_t c = 1; c < nc; ++c)
+            for (uint16_t c = 1; c < nc; ++c)  // the chroma (not alpha: luma-like)
               full[c] = tc[c].synth(R0, planes[c][R1].ref(), rx0, rx1, ry0, ry1);
           }
         }
@@ -408,6 +431,7 @@ struct Pipeline {
               px.g[i] = rgb[1];
               px.b[i] = rgb[2];
               px.y[i] = luma(rgb[0], rgb[1], rgb[2]);
+              px.a[i] = alpha >= 0 ? to_alpha(tc, value_full(static_cast<uint16_t>(alpha), x, y)) : 255.0f;
               if (o.capture_pixels && tx + i % 4 < txe && ty + i / 4 < tye) {
                 float *d = &res.mip0_rgb[(static_cast<size_t>(ty + i / 4) * m0.width
                                           + static_cast<size_t>(tx + i % 4))
@@ -421,7 +445,7 @@ struct Pipeline {
             ++res.stats.blocks_mip0;
             if (h.flat) ++res.stats.blocks_flat;
             encode_block(px, h, o,
-                         &m0.blocks[(static_cast<size_t>(ty / 4) * bw0 + static_cast<size_t>(tx / 4)) * 8]);
+                         &m0.blocks[(static_cast<size_t>(ty / 4) * bw0 + static_cast<size_t>(tx / 4)) * bb]);
           }
         // Mip 1 blocks of the region.
         if (m1 != nullptr) {
@@ -440,6 +464,7 @@ struct Pipeline {
                 px.g[i] = rgb[1];
                 px.b[i] = rgb[2];
                 px.y[i] = luma(rgb[0], rgb[1], rgb[2]);
+                px.a[i] = alpha >= 0 ? to_alpha(tc, value_half(static_cast<uint16_t>(alpha), x, y)) : 255.0f;
                 if (o.capture_pixels && tx + i % 4 < sxe && ty + i / 4 < sye) {
                   float *d = &res.mip1_rgb[(static_cast<size_t>(ty + i / 4) * m1->width
                                             + static_cast<size_t>(tx + i % 4))
@@ -452,7 +477,7 @@ struct Pipeline {
               const BlockHints h = hints(tc, planes, nl, 1, ox[1] + tx, oy[1] + ty);
               encode_block(
                   px, h, o,
-                  &m1->blocks[(static_cast<size_t>(ty / 4) * bw1 + static_cast<size_t>(tx / 4)) * 8]);
+                  &m1->blocks[(static_cast<size_t>(ty / 4) * bw1 + static_cast<size_t>(tx / 4)) * bb]);
             }
         }
       }
@@ -465,7 +490,9 @@ struct Pipeline {
 }  // namespace
 
 bool plan_codeblock(const PipelineOptions &opt, bool ycc, uint8_t nl, const subband_codeblock_info &i) {
-  if (!ycc || i.component == 0 || i.resolution != nl) return true;
+  // Only the chroma (components 1 and 2 of YCbCr) may lose its finest detail: luma and alpha
+  // keep theirs.
+  if (!ycc || i.component == 0 || i.component > 2 || i.resolution != nl) return true;
   switch (opt.chroma_detail) {
     case ChromaDetail::Skip:
       return false;
@@ -477,6 +504,13 @@ bool plan_codeblock(const PipelineOptions &opt, bool ycc, uint8_t nl, const subb
       return area > 0 && 8.0 * i.length / area > opt.chroma_bits_per_coef;
     }
   }
+}
+
+int alpha_component(const PipelineOptions &opt, uint16_t ncomp) {
+  if (!format_has_alpha(opt.format)) return -1;
+  if (ncomp == 2) return 1;  // grey + alpha
+  if (ncomp >= 4) return 3;  // RGB + alpha
+  return -1;                 // opaque: alpha 255
 }
 
 bool codestream_is_ht(const std::vector<uint8_t> &cs) {
@@ -521,9 +555,11 @@ TextureResult run_pipeline(const std::vector<uint8_t> &codestream, const Pipelin
                                     pipeline_threads(opt, codestream_is_ht(codestream)));
   dec.parse();
   const uint16_t ncomp = dec.get_num_component();
-  if (ncomp == 2 || ncomp == 0) throw std::runtime_error("1 or 3+ components are supported");
-  P.nc                 = ncomp >= 3 ? 3 : 1;
-  P.ycc                = P.nc == 3 && dec.get_mct() != 0;
+  if (ncomp == 0) throw std::runtime_error("no components");
+  P.nc    = ncomp >= 3 ? 3 : 1;
+  P.alpha = alpha_component(opt, ncomp);
+  P.bb    = block_bytes(opt.format);
+  P.ycc   = P.nc == 3 && dec.get_mct() != 0;
   const uint8_t levels = dec.get_minumum_DWT_levels();
   if (levels < opt.reduce + 2)
     throw std::runtime_error("the pipeline needs at least 2 decomposition levels");
@@ -534,8 +570,9 @@ TextureResult run_pipeline(const std::vector<uint8_t> &codestream, const Pipelin
     PipelineStats &s = res.stats;
     ++s.cblk_total;
     s.cblk_bytes_total += i.length;
-    const bool decode = plan_codeblock(opt, P.ycc, P.nl_expected, i);
-    if (P.ycc && i.component > 0 && i.resolution == P.nl_expected) {
+    // Components past colour and alpha are not decoded.
+    const bool decode = i.component < P.ncp() && plan_codeblock(opt, P.ycc, P.nl_expected, i);
+    if (P.ycc && i.component > 0 && i.component < 3 && i.resolution == P.nl_expected) {
       ++s.chroma_fine_cblk;
       if (decode) {
         ++s.chroma_fine_cblk_decoded;
@@ -570,7 +607,7 @@ void encode_coarse_mips(std::vector<RgbImage> &deferred, uint32_t nl, const Pipe
 }
 
 TextureResult encode_rgb_reference(const std::vector<uint8_t> &rgb, uint32_t w, uint32_t h, TexFormat f,
-                                   bool mips) {
+                                   bool mips, const std::vector<uint8_t> *alpha) {
   TextureResult res;
   res.width  = w;
   res.height = h;
@@ -579,7 +616,10 @@ TextureResult encode_rgb_reference(const std::vector<uint8_t> &rgb, uint32_t w, 
   o.guided = false;
   RgbF img;
   img.init(w, h);
-  for (size_t i = 0; i < img.d.size(); ++i) img.d[i] = rgb[i];
+  for (size_t i = 0; i < size_t{w} * h; ++i) {
+    for (int k = 0; k < 3; ++k) img.d[4 * i + static_cast<size_t>(k)] = rgb[3 * i + static_cast<size_t>(k)];
+    if (alpha != nullptr) img.d[4 * i + 3] = (*alpha)[i];
+  }
   const auto t0 = Clock::now();
   for (;;) {
     res.mips.emplace_back();
@@ -597,8 +637,9 @@ std::vector<uint8_t> decode_texture(const MipLevel &m, TexFormat f) {
   for (uint32_t by = 0; by < bh; ++by)
     for (uint32_t bx = 0; bx < bw; ++bx) {
       uint8_t rgb[48];
-      const uint8_t *blk = &m.blocks[(static_cast<size_t>(by) * bw + bx) * 8];
-      if (f == TexFormat::BC1)
+      const uint8_t *blk = &m.blocks[(static_cast<size_t>(by) * bw + bx) * block_bytes(f)];
+      if (format_has_alpha(f)) blk += 8;  // the colour block
+      if (!format_is_etc(f))
         bc1_decode(blk, rgb);
       else if (!etc2_decode(blk, rgb))
         std::memset(rgb, 255, sizeof(rgb));
@@ -606,6 +647,26 @@ std::vector<uint8_t> decode_texture(const MipLevel &m, TexFormat f) {
         const uint32_t x = bx * 4 + static_cast<uint32_t>(i % 4), y = by * 4 + static_cast<uint32_t>(i / 4);
         if (x >= m.width || y >= m.height) continue;
         std::memcpy(&out[(static_cast<size_t>(y) * m.width + x) * 3], &rgb[3 * i], 3);
+      }
+    }
+  return out;
+}
+
+std::vector<uint8_t> decode_alpha(const MipLevel &m, TexFormat f) {
+  std::vector<uint8_t> out(static_cast<size_t>(m.width) * m.height, 255);
+  if (!format_has_alpha(f)) return out;
+  const uint32_t bw = blocks_of(m.width), bh = blocks_of(m.height);
+  for (uint32_t by = 0; by < bh; ++by)
+    for (uint32_t bx = 0; bx < bw; ++bx) {
+      uint8_t a[16];
+      const uint8_t *blk = &m.blocks[(static_cast<size_t>(by) * bw + bx) * 16];
+      if (f == TexFormat::BC3)
+        bc3_alpha_decode(blk, a);
+      else
+        eac_alpha_decode(blk, a);
+      for (int i = 0; i < 16; ++i) {
+        const uint32_t x = bx * 4 + static_cast<uint32_t>(i % 4), y = by * 4 + static_cast<uint32_t>(i / 4);
+        if (x < m.width && y < m.height) out[static_cast<size_t>(y) * m.width + x] = a[i];
       }
     }
   return out;

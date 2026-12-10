@@ -44,7 +44,8 @@ class FusedPass {
   // components used; ycc: the colour transform is in use.  A tile handed over in strips
   // (subband_options::strip_rows) comes in several calls: each records the work its new
   // rows allow and starts it without waiting (Device::flush); the last waits for it all.
-  void tile(const open_htj2k::subband_tile &t, uint16_t nc, bool ycc);
+  // nc colour components (1 or 3), ycc, and the alpha component (alpha formats), or -1.
+  void tile(const open_htj2k::subband_tile &t, uint16_t nc, bool ycc, int alpha = -1);
 
   uint32_t width() const { return w0_; }
   uint32_t height() const { return h0_; }
@@ -66,7 +67,9 @@ class FusedPass {
 
  private:
   void start(const open_htj2k::subband_tile_component &c0, uint8_t nl);
-  void open_tile(const open_htj2k::subband_tile &t, uint16_t nc, bool ycc);
+  void open_tile(const open_htj2k::subband_tile &t, uint16_t nc, bool ycc, int alpha);
+  // Synthesized like luma: Y (or every colour component without the colour transform), alpha.
+  bool luma_like(uint16_t c) const { return !ycc_ || c == 0 || static_cast<int>(c) == alpha_; }
   bool region_ready(const open_htj2k::subband_tile &t, uint32_t gy) const;
   void dispatch_regions(uint32_t gy0, uint32_t n);
   size_t fused_slot() const;
@@ -93,7 +96,9 @@ class FusedPass {
   std::unique_ptr<FusedParams> fp_;              // the current tile's, but for gy0
   // The current tile, while its strips come in.
   bool tile_open_ = false, coarse_done_ = false, ycc_ = false;
-  uint16_t nc_ = 0;
+  uint16_t nc_ = 0;     // colour components
+  int alpha_    = -1;    // the alpha component, or none
+  uint16_t ncp_ = 0;     // components used: colour, then alpha
   std::vector<uint8_t> synth_done_;
   uint32_t gx_ = 0, gy_count_ = 0, next_gy_ = 0;  // regions per row, rows, first not dispatched
   bool started_      = false;

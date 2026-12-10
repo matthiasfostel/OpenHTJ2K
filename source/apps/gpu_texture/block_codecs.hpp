@@ -2,7 +2,11 @@
 // All rights reserved.  BSD 3-Clause license (see LICENSE).
 //
 // 4x4 block codecs for the GPU texture pipeline: BC1 (DXT1, RGB) and ETC2 RGB8
-// (individual, differential and planar modes; the T and H modes are not produced).
+// (individual, differential and planar modes; the T and H modes are not produced), and the
+// alpha blocks of BC3 (DXT5) and ETC2 RGBA8 (EAC).  A BC3 block is a BC3 alpha block
+// followed by a BC1 colour block (always decoded in 4-colour mode: the BC1 encoders never
+// use the 3-colour mode's black); an ETC2 RGBA8 block is an EAC alpha block followed by an
+// ETC2 RGB8 block.
 //
 // Two encoders per format:
 //  - guided: takes its decisions from wavelet hints (subband energies of the block) and
@@ -20,6 +24,7 @@ namespace gputex {
 // and the luma of each pixel (ICT weights).
 struct BlockPixels {
   float r[16], g[16], b[16], y[16];
+  float a[16];  // alpha (0..255), for the alpha formats
 };
 
 // Wavelet hints of one block, from its subband coefficients (8-bit sample units).
@@ -54,6 +59,19 @@ void etc2_encode_reference(const BlockPixels &px, uint8_t out[8]);
 void bc1_decode(const uint8_t in[8], uint8_t rgb[48]);
 // Returns false for the T and H modes, which this decoder does not implement.
 bool etc2_decode(const uint8_t in[8], uint8_t rgb[48]);
+
+// Alpha blocks (8 bytes) from 8-bit alpha, pixel (x, y) at 4 * y + x.  One encoder each,
+// on integers only (the GPU kernels run the same arithmetic): BC3 tries the 8-value mode
+// on the block's range and nearby endpoints, and the 6-value mode (with exact 0 and 255)
+// where the block has 0 or 255; EAC tries every table with the two multipliers and three
+// base values that span the block's range.  The lowest sum of squared errors wins (the
+// first on ties).
+void bc3_alpha_encode(const uint8_t a[16], uint8_t out[8]);
+void bc3_alpha_decode(const uint8_t in[8], uint8_t a[16]);
+void eac_alpha_encode(const uint8_t a[16], uint8_t out[8]);
+void eac_alpha_decode(const uint8_t in[8], uint8_t a[16]);
+// A pixel's alpha on 8 bits: clamped to 0..255, rounded half up.
+uint8_t alpha8(float a);
 
 // Sum of squared errors of a decoded block against the pixels (clamped to 0..255).
 double block_sse(const BlockPixels &px, const uint8_t rgb[48]);

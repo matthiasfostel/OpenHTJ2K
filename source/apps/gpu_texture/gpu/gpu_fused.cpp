@@ -30,7 +30,7 @@ struct CompParams {
   PlaneDesc llk1;
 };
 struct FusedParams {
-  CompParams comp[3];
+  CompParams comp[4];  // colour, then alpha
   int32_t U0, U1, V0, V1;
   int32_t R1u0, R1u1, R1v0, R1v1;
   int32_t ox0, oy0, ox1, oy1;
@@ -40,20 +40,20 @@ struct FusedParams {
   uint32_t flags, bw0, bw1, refine;
   uint32_t blk0, blk1, pitch0, pitch1;
   float flat_thr, planar_energy;
-  uint32_t nl, pad5;
+  uint32_t nl, alpha;  // alpha: its component, ~0u: none
 };
 static_assert(sizeof(CompParams) == 12 * 32, "CompParams layout");
-static_assert(sizeof(FusedParams) == 3 * sizeof(CompParams) + 144, "FusedParams layout");
+static_assert(sizeof(FusedParams) == 4 * sizeof(CompParams) + 144, "FusedParams layout");
 
 namespace {
 
 struct CoarseParams {
-  PlaneDesc ll[3];
+  PlaneDesc ll[4];  // colour, then alpha
   float scale[4], dc[4], u8[4];
   int32_t x0, y0, x1, y1;
   int32_t ox, oy;
   uint32_t nc, ycc;
-  uint32_t transformation, flags, refine, pad0;
+  uint32_t transformation, flags, refine, alpha;  // alpha: its component, ~0u: none
   uint32_t src_off, src_w, src_h, pad1;
   uint32_t dst_off, dst_w, dst_h, pad2;
   uint32_t blk_off, bw, bh, hint2;  // hint2: where mip 2's hints start in the hint buffer, ~0u: none
@@ -62,7 +62,7 @@ struct CoarseParams {
   // width | height << 16, block word offset, blocks per row | per column << 16}.
   uint32_t mips[16][4];
 };
-static_assert(sizeof(CoarseParams) == 512, "CoarseParams layout");
+static_assert(sizeof(CoarseParams) == 544, "CoarseParams layout");
 
 // coarse_hints (shaders/coarse_hints.slang).
 struct HintComp {
@@ -98,24 +98,32 @@ FusedPass::FusedPass(Device &dev, const Options &opt) : dev_(dev), opt_(opt), ti
                                        BindingKind::StorageRead,      BindingKind::StorageRead,
                                        BindingKind::StorageReadWrite, BindingKind::StorageReadWrite};
   // ... and the pixels between the two fused kernels.
+  // ... and the alpha component's buffer (binding 8): 8 storage buffers, WebGPU's baseline.
   const std::vector<BindingKind> fl7 = {BindingKind::Uniform,          BindingKind::StorageRead,
                                         BindingKind::StorageRead,      BindingKind::StorageRead,
                                         BindingKind::StorageReadWrite, BindingKind::StorageReadWrite,
-                                        BindingKind::StorageReadWrite, BindingKind::StorageReadWrite};
+                                        BindingKind::StorageReadWrite, BindingKind::StorageReadWrite,
+                                        BindingKind::StorageRead};
   fused_                             = dev_.create_pipeline(kernel_fused_region(), fl7);
-  fenc_                              = dev_.create_pipeline(
-      opt_.format == TexFormat::ETC2 ? kernel_fused_encode_etc2() : kernel_fused_encode_bc1(), fl7);
+  fenc_                              = dev_.create_pipeline(opt_.format == TexFormat::ETC2        ? kernel_fused_encode_etc2()
+                                                            : opt_.format == TexFormat::BC3       ? kernel_fused_encode_bc3()
+                                                            : opt_.format == TexFormat::ETC2_RGBA ? kernel_fused_encode_etc2a()
+                                                                                                   : kernel_fused_encode_bc1(),
+                                                            fl7);
   params_ = dev_.create_buffer(fused_slot() * kFusedSlots, BufferKind::Uniform);
   fp_.reset(new FusedParams());
   // The coarse kernels: ... and the mip 2 hints (coarse_encode reads them).
   const std::vector<BindingKind> cl = {BindingKind::Uniform,          BindingKind::StorageRead,
                                        BindingKind::StorageRead,      BindingKind::StorageRead,
                                        BindingKind::StorageReadWrite, BindingKind::StorageReadWrite,
-                                       BindingKind::StorageReadWrite};
+                                       BindingKind::StorageReadWrite, BindingKind::StorageRead};
   gather_                            = dev_.create_pipeline(kernel_coarse_gather(), cl);
   downsample_                        = dev_.create_pipeline(kernel_coarse_downsample(), cl);
-  encode_                            = dev_.create_pipeline(
-      opt_.format == TexFormat::ETC2 ? kernel_coarse_encode_etc2() : kernel_coarse_encode_bc1(), cl);
+  encode_ = dev_.create_pipeline(opt_.format == TexFormat::ETC2        ? kernel_coarse_encode_etc2()
+                                 : opt_.format == TexFormat::BC3       ? kernel_coarse_encode_bc3()
+                                 : opt_.format == TexFormat::ETC2_RGBA ? kernel_coarse_encode_etc2a()
+                                                                        : kernel_coarse_encode_bc1(),
+                                 cl);
   cparams_ = dev_.create_buffer(coarse_slot_size() * kCoarseSlots, BufferKind::Uniform);
   hints2_  = dev_.create_pipeline(kernel_coarse_hints(),
                                   {BindingKind::Uniform, BindingKind::StorageRead, BindingKind::StorageRead,
@@ -162,9 +170,9 @@ void FusedPass::start(const open_htj2k::subband_tile_component &c0, uint8_t nl) 
   for (uint32_t k = 0; k < num_mips_; ++k) {
     const uint32_t w = std::max(1u, w0_ >> k), h = std::max(1u, h0_ >> k);
     blk_off_[k] = blk;
-    blk += size_t{(w + 3) / 4} * ((h + 3) / 4) * 8;
+    blk += size_t{(w + 3) / 4} * ((h + 3) / 4) * block_bytes(opt_.format);
     img_off_[k] = img;
-    if (k >= 2) img += size_t{w} * h * 3;
+    if (k >= 2) img += size_t{w} * h * 4;  // RGBA
   }
   blk_off_[num_mips_] = blk;
   const size_t npix   = opt_.debug_pixels ? (size_t{w0_} * h0_ + size_t{w1_} * h1_) * 3 : 1;
@@ -173,8 +181,10 @@ void FusedPass::start(const open_htj2k::subband_tile_component &c0, uint8_t nl) 
   // Mips 0 and 1 of three components as fp16 pairs (see pix in shaders/fused.slang).
   pitch0_            = (w0_ + 1) / 2;
   pitch1_            = opt_.mips ? (w1_ + 1) / 2 : 0;
-  pix1_              = 3 * pitch0_ * h0_;
-  const size_t words = size_t{3} * pitch0_ * h0_ + size_t{3} * pitch1_ * (opt_.mips ? h1_ : 0);
+  // A plane per component, colour and alpha (RGBA: 4).
+  const uint32_t np  = std::max<uint32_t>(3, ncp_);
+  pix1_              = np * pitch0_ * h0_;
+  const size_t words = size_t{np} * pitch0_ * h0_ + size_t{np} * pitch1_ * (opt_.mips ? h1_ : 0);
   if (words > UINT32_MAX) throw std::runtime_error("image too large for 32-bit pixel offsets");
   pix_ = dev_.create_buffer(std::max<size_t>(words, 1) * 4, BufferKind::Storage);
   // The hints between the kernels, 5 floats per block (when the encoder uses them): those of
@@ -191,24 +201,23 @@ void FusedPass::start(const open_htj2k::subband_tile_component &c0, uint8_t nl) 
   started_ = true;
 }
 
-void FusedPass::tile(const open_htj2k::subband_tile &t, uint16_t nc, bool ycc) {
-  if (!tile_open_) open_tile(t, nc, ycc);
+void FusedPass::tile(const open_htj2k::subband_tile &t, uint16_t nc, bool ycc, int alpha) {
+  if (!tile_open_) open_tile(t, nc, ycc, alpha);
   // Stage 2 and the uploads: the rows that became final, then the HT code-blocks the
   // library deferred in this step (their rows are among them).
   tile_.upload_rows(t);
   if (!t.ht_blocks.empty()) {
     if (!opt_.gpu_decode) throw std::runtime_error("deferred HT code-blocks without gpu_decode");
     if (!ht_) ht_.reset(new GpuHtDecoder(dev_));
-    ht_->decode(t, tile_, nc_);
+    ht_->decode(t, tile_, ncp_);  // colour and alpha
   }
   // Stage 3: the full LL planes the regions start from, once their subbands are final;
   // then the coarse mips' share of the tile (they read those LL planes).
   const uint8_t nl = nl_;
   bool all_synth   = true;
-  for (uint16_t c = 0; c < nc_; ++c) {
+  for (uint16_t c = 0; c < ncp_; ++c) {
     if (synth_done_[c]) continue;
-    const bool luma_like = !ycc_ || c == 0;
-    const uint8_t top    = static_cast<uint8_t>(luma_like ? nl - 2 : nl - 1);
+    const uint8_t top = static_cast<uint8_t>(luma_like(c) ? nl - 2 : nl - 1);
     bool ready           = true;
     for (const open_htj2k::subband_plane &p : t.components[c].planes)
       if (p.resolution <= top && p.y_done < p.y1) ready = false;
@@ -252,8 +261,13 @@ void FusedPass::tile(const open_htj2k::subband_tile &t, uint16_t nc, bool ycc) {
   tile_open_ = false;
 }
 
-void FusedPass::open_tile(const open_htj2k::subband_tile &t, uint16_t nc, bool ycc) {
-  if (t.components.size() < nc) throw std::runtime_error("tile without all components");
+void FusedPass::open_tile(const open_htj2k::subband_tile &t, uint16_t nc, bool ycc, int alpha) {
+  nc_     = nc;
+  ycc_    = ycc;
+  alpha_  = alpha;
+  ncp_    = static_cast<uint16_t>(nc + (alpha >= 0 ? 1 : 0));
+  if (alpha >= 0 && alpha != nc) throw std::runtime_error("the alpha component follows the colour ones");
+  if (t.components.size() < ncp_) throw std::runtime_error("tile without all components");
   const open_htj2k::subband_tile_component &c0 = t.components[0];
   const uint8_t nl                             = c0.num_levels;
   if (nl < 2) throw std::runtime_error("the pipeline needs at least 2 decomposition levels");
@@ -265,7 +279,7 @@ void FusedPass::open_tile(const open_htj2k::subband_tile &t, uint16_t nc, bool y
   if ((U0 - ox_[0]) % 8 != 0 || (V0 - oy_[0]) % 8 != 0 || (R1u0 - ox_[1]) % 4 != 0
       || (R1v0 - oy_[1]) % 4 != 0)
     throw std::runtime_error("tiles must start on multiples of 8 pixels (texture blocks span tiles)");
-  for (uint16_t c = 1; c < nc; ++c) {
+  for (uint16_t c = 1; c < ncp_; ++c) {
     const auto &cc = t.components[c];
     if (cc.num_levels != nl || cc.transformation != c0.transformation || cc.res_x0 != c0.res_x0
         || cc.res_x1 != c0.res_x1 || cc.res_y0 != c0.res_y0 || cc.res_y1 != c0.res_y1)
@@ -275,13 +289,11 @@ void FusedPass::open_tile(const open_htj2k::subband_tile &t, uint16_t nc, bool y
   // No plane holds CPU-decoded data (every block is deferred to the GPU, or none is
   // coded): the subbands are zeroed on the device in one go.
   bool none = true;
-  for (uint16_t c = 0; c < nc; ++c)
+  for (uint16_t c = 0; c < ncp_; ++c)
     for (const open_htj2k::subband_plane &p : t.components[c].planes)
       if (p.data != nullptr || p.idata != nullptr) none = false;
-  tile_.layout(t, nc, none);
-  nc_  = nc;
-  ycc_ = ycc;
-  synth_done_.assign(nc, 0);
+  tile_.layout(t, ncp_, none);
+  synth_done_.assign(ncp_, 0);
   coarse_done_ = false;
   next_gy_     = 0;
   fslot_       = 0;
@@ -289,8 +301,8 @@ void FusedPass::open_tile(const open_htj2k::subband_tile &t, uint16_t nc, bool y
 
   FusedParams &fp = *fp_;
   fp              = FusedParams{};
-  for (uint16_t c = 0; c < nc; ++c) {
-    const bool luma_like = !ycc || c == 0;
+  for (uint16_t c = 0; c < ncp_; ++c) {
+    const bool luma_like = this->luma_like(c);
     const uint8_t top    = static_cast<uint8_t>(luma_like ? nl - 2 : nl - 1);
     const TileComp &tc   = tile_.comp(c);
     CompParams &cp       = fp.comp[c];
@@ -337,6 +349,7 @@ void FusedPass::open_tile(const open_htj2k::subband_tile &t, uint16_t nc, bool y
   fp.w1             = opt_.mips ? w1_ : 0;  // no mip 1 blocks
   fp.h1             = opt_.mips ? h1_ : 0;
   fp.nc             = nc;
+  fp.alpha          = alpha >= 0 ? static_cast<uint32_t>(alpha) : 0xffffffffu;
   fp.ycc            = ycc ? 1u : 0u;
   fp.transformation = c0.transformation;
   fp.out0           = 0;
@@ -345,7 +358,7 @@ void FusedPass::open_tile(const open_htj2k::subband_tile &t, uint16_t nc, bool y
   fp.pitch0         = pitch0_;
   fp.pitch1         = pitch1_;
   fp.flags          = 2u | (opt_.debug_pixels ? 1u : 0u) | (opt_.reference ? 4u : 0u)
-             | (opt_.format == TexFormat::ETC2 ? 8u : 0u) | (opt_.hints ? 16u : 0u)
+             | (format_is_etc(opt_.format) ? 8u : 0u) | (opt_.hints ? 16u : 0u)
              | (opt_.enc.luma_fit ? 32u : 0u) | (opt_.enc.both_flips ? 64u : 0u);
   // GPUTEX_NO_ENCODE=1 (timing only, the texture is left empty): the fused regions
   // synthesize their pixels but encode no blocks, to time the two apart.
@@ -371,8 +384,8 @@ void FusedPass::open_tile(const open_htj2k::subband_tile &t, uint16_t nc, bool y
 bool FusedPass::region_ready(const open_htj2k::subband_tile &t, uint32_t gy) const {
   const FusedParams &fp = *fp_;
   const int64_t ry1     = std::min<int64_t>(int64_t{fp.V0} + int64_t{kRegion} * (gy + 1), fp.V1);
-  for (uint16_t c = 0; c < nc_; ++c) {
-    const bool luma_like = !ycc_ || c == 0;
+  for (uint16_t c = 0; c < ncp_; ++c) {
+    const bool luma_like = this->luma_like(c);
     for (const open_htj2k::subband_plane &p : t.components[c].planes) {
       int64_t need;
       if (p.resolution == nl_) {
@@ -413,7 +426,8 @@ void FusedPass::dispatch_regions(uint32_t gy0, uint32_t n) {
                  {4, out_, 0, 0},
                  {5, blocks_, 0, 0},
                  {6, pix_, 0, 0},
-                 {7, hint_, 0, 0}},
+                 {7, hint_, 0, 0},
+                 {8, tdata(3), 0, 0}},
                 gx_, n, 1);
   if ((fp.flags & 3u) == 0) return;  // GPUTEX_NO_ENCODE
   dev_.set_stage(GPU_STAGE_ENCODE);
@@ -425,7 +439,8 @@ void FusedPass::dispatch_regions(uint32_t gy0, uint32_t n) {
                  {4, out_, 0, 0},
                  {5, blocks_, 0, 0},
                  {6, pix_, 0, 0},
-                 {7, hint_, 0, 0}},
+                 {7, hint_, 0, 0},
+                 {8, tdata(3), 0, 0}},
                 gx_, n, fp.w1 > 0 ? 2u : 1u);
 }
 
@@ -447,7 +462,7 @@ size_t FusedPass::coarse_slot() {
 }
 
 uint32_t FusedPass::coarse_flags() const {
-  return (opt_.reference ? 4u : 0u) | (opt_.format == TexFormat::ETC2 ? 8u : 0u)
+  return (opt_.reference ? 4u : 0u) | (format_is_etc(opt_.format) ? 8u : 0u)
          | (opt_.enc.luma_fit ? 32u : 0u) | (opt_.enc.both_flips ? 64u : 0u);
 }
 
@@ -456,7 +471,7 @@ void FusedPass::gather_coarse(uint16_t nc, bool ycc) {
   for (uint32_t k = 2; k < num_mips_ && k <= nl_; ++k) {
     const uint8_t r = static_cast<uint8_t>(nl_ - k);
     CoarseParams cp{};
-    for (uint16_t c = 0; c < nc; ++c) {
+    for (uint16_t c = 0; c < ncp_; ++c) {  // colour, then alpha
       const TileComp &tc = tile_.comp(c);
       cp.ll[c]           = tile_.ll(c, r);
       cp.scale[c]        = tc.ll_gain(r) * tc.to_sample();
@@ -471,6 +486,7 @@ void FusedPass::gather_coarse(uint16_t nc, bool ycc) {
     cp.ox              = ox_[k];
     cp.oy              = oy_[k];
     cp.nc              = nc;
+    cp.alpha           = alpha_ >= 0 ? static_cast<uint32_t>(alpha_) : 0xffffffffu;
     cp.ycc             = ycc ? 1u : 0u;
     cp.transformation  = tile_.comp(0).transformation();
     cp.dst_off         = static_cast<uint32_t>(img_off_[k]);
@@ -488,7 +504,8 @@ void FusedPass::gather_coarse(uint16_t nc, bool ycc) {
                    {3, tdata(2), 0, 0},
                    {4, images_, 0, 0},
                    {5, blocks_, 0, 0},
-                   {6, hint_, 0, 0}},
+                   {6, hint_, 0, 0},
+                   {7, tdata(3), 0, 0}},
                   (w + 15) / 16, (h + 15) / 16, 1);
   }
   mip2_hints(nc, ycc);
@@ -582,7 +599,8 @@ void FusedPass::finish() {
                    {3, tdata(2), 0, 0},
                    {4, images_, 0, 0},
                    {5, blocks_, 0, 0},
-                   {6, hint_, 0, 0}},
+                   {6, hint_, 0, 0},
+                   {7, tdata(3), 0, 0}},
                   (cp.dst_w + 15) / 16, (cp.dst_h + 15) / 16, 1);
   }
   // Then every coarse mip's blocks in one dispatch (workgroup z: the mip).  One dispatch a
@@ -618,7 +636,8 @@ void FusedPass::finish() {
                    {3, tdata(2), 0, 0},
                    {4, images_, 0, 0},
                    {5, blocks_, 0, 0},
-                   {6, hint_, 0, 0}},
+                   {6, hint_, 0, 0},
+                   {7, tdata(3), 0, 0}},
                   gx, gy, std::min<uint32_t>(num_mips_ - 2, 16));
   }
   const auto t_wait = Clock::now();
@@ -675,7 +694,7 @@ TextureResult run_gpu_pipeline(const std::vector<uint8_t> &codestream, const Pip
   fo.format         = opt.format;
   fo.debug_pixels   = opt.capture_pixels;
   fo.reference      = !opt.guided;
-  fo.hints          = opt.use_hints && (opt.format == TexFormat::ETC2 || opt.gpu_bc1_hints);
+  fo.hints          = opt.use_hints && (format_is_etc(opt.format) || opt.gpu_bc1_hints);
   fo.mips           = opt.mips;
   fo.flat_threshold = opt.flat_threshold;
   fo.enc            = opt.enc;
@@ -688,8 +707,10 @@ TextureResult run_gpu_pipeline(const std::vector<uint8_t> &codestream, const Pip
   open_htj2k::openhtj2k_decoder dec(codestream.data(), codestream.size(), opt.reduce, threads);
   dec.parse();
   const uint16_t ncomp = dec.get_num_component();
-  if (ncomp == 2 || ncomp == 0) throw std::runtime_error("1 or 3+ components are supported");
+  if (ncomp == 0) throw std::runtime_error("no components");
   const uint16_t nc    = ncomp >= 3 ? 3 : 1;
+  const int alpha      = alpha_component(opt, ncomp);
+  const uint16_t ncp   = static_cast<uint16_t>(nc + (alpha >= 0 ? 1 : 0));
   const bool ycc       = nc == 3 && dec.get_mct() != 0;
   const uint8_t levels = dec.get_minumum_DWT_levels();
   if (levels < opt.reduce + 2)
@@ -708,14 +729,15 @@ TextureResult run_gpu_pipeline(const std::vector<uint8_t> &codestream, const Pip
   so.strip_tail  = tail;
   so.strip_halo  = 8;  // what region_ready() asks of the finest two levels
   so.strip_plane = [&](uint16_t c, uint8_t r) {
-    const bool luma_like = !ycc || c == 0;
+    const bool luma_like = !ycc || c == 0 || static_cast<int>(c) == alpha;
     return r + (luma_like ? 2u : 1u) > nl;
   };
   dec.invoke_subbands(
       [&](const open_htj2k::subband_codeblock_info &i) {
         ++res.stats.cblk_total;
         res.stats.cblk_bytes_total += i.length;
-        const bool d = plan_codeblock(opt, ycc, nl, i);
+        // Components past colour and alpha are not decoded.
+        const bool d = i.component < ncp && plan_codeblock(opt, ycc, nl, i);
         if (d) {
           ++res.stats.cblk_decoded;
           res.stats.cblk_bytes_decoded += i.length;
@@ -725,7 +747,7 @@ TextureResult run_gpu_pipeline(const std::vector<uint8_t> &codestream, const Pip
       [&](const open_htj2k::subband_tile &t) {
         const auto t0 = Clock::now();
         // Every block to decode was deferred to the GPU: no plane holds CPU-decoded data.
-        pass.tile(t, nc, ycc);
+        pass.tile(t, nc, ycc, alpha);
         sink_ms += ms_since(t0);
       },
       so);
@@ -756,7 +778,10 @@ TextureResult run_gpu_pipeline(const std::vector<uint8_t> &codestream, const Pip
   }
 
   // The texture itself: blocks are copied from a buffer into the image, mip by mip.
-  const BlockFormat bf = opt.format == TexFormat::BC1 ? BlockFormat::BC1_RGB : BlockFormat::ETC2_RGB8;
+  const BlockFormat bf = opt.format == TexFormat::BC1   ? BlockFormat::BC1_RGB
+                         : opt.format == TexFormat::BC3 ? BlockFormat::BC3_RGBA
+                         : opt.format == TexFormat::ETC2_RGBA ? BlockFormat::ETC2_RGBA8
+                                                              : BlockFormat::ETC2_RGB8;
   if (opt.upload_texture && dev.supports(bf)) {
     // Straight from the GPU buffer the blocks were encoded into.
     const TextureId tex =

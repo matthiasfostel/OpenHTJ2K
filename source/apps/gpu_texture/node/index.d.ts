@@ -1,5 +1,10 @@
-/** Block-compressed texture format: BC1 (desktop GPUs, S3TC) or ETC2 RGB8 (mobile, GLES 3). */
-export type TextureFormat = 'bc1' | 'etc2';
+/**
+ * Block-compressed texture format. Opaque, 8-byte blocks: BC1 (desktop GPUs, S3TC) or ETC2
+ * RGB8 (mobile, GLES 3). With alpha, 16-byte blocks (an alpha block, then the colour block):
+ * BC3 (DXT5) or 'etc2a', ETC2 RGBA8 with EAC alpha. The alpha comes from the codestream's
+ * alpha component (the 4th of RGBA, the 2nd of grey + alpha); without one it is 255.
+ */
+export type TextureFormat = 'bc1' | 'etc2' | 'bc3' | 'etc2a';
 
 export interface EncoderOptions {
   /** Default 'bc1'. */
@@ -35,7 +40,7 @@ export interface EncodeOptions {
 export interface MipLevel {
   width: number;
   height: number;
-  /** 8 bytes per 4x4 block, row-major (ceil(width / 4) x ceil(height / 4) blocks). */
+  /** 8 bytes (bc1, etc2) or 16 bytes (bc3, etc2a) per 4x4 block, row-major (ceil(width / 4) x ceil(height / 4) blocks). */
   data: Buffer;
 }
 

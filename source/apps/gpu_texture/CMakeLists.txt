@@ -32,11 +32,14 @@ if(OPENHTJ2K_GPUTEX_VULKAN OR OPENHTJ2K_GPUTEX_WEBGPU)
                       "fused_encode_etc2.slang:fused_encode_etc2" "coarse.slang:coarse_gather"
                       "coarse.slang:coarse_downsample" "coarse_encode_bc1.slang:coarse_encode_bc1"
                       "coarse_encode_etc2.slang:coarse_encode_etc2" "coarse_hints.slang:coarse_hints"
+                      "fused_encode_bc3.slang:fused_encode_bc3" "fused_encode_etc2a.slang:fused_encode_etc2a"
+                      "coarse_encode_bc3.slang:coarse_encode_bc3" "coarse_encode_etc2a.slang:coarse_encode_etc2a"
                       "ht_decode.slang:ht_decode"
                       "ht_decode_small.slang:ht_decode_small" "ht_decode_cleanup.slang:ht_decode_cleanup"
                       "expand.slang:expand_int16")
   # Shader modules the kernels import.
   set(_gputex_modules "${CMAKE_CURRENT_SOURCE_DIR}/shaders/bc1.slang" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/etc2.slang"
+                      "${CMAKE_CURRENT_SOURCE_DIR}/shaders/alpha.slang"
                       "${CMAKE_CURRENT_SOURCE_DIR}/shaders/ht_decode.slang"
                       "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fused.slang"
                       "${CMAKE_CURRENT_SOURCE_DIR}/shaders/coarse.slang")

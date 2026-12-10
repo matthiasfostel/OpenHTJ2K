@@ -14,7 +14,7 @@ namespace gputex {
 // Writes a KTX 1.1 file: GL_COMPRESSED_RGB_S3TC_DXT1_EXT (BC1) or GL_COMPRESSED_RGB8_ETC2.
 void write_ktx(const std::string &path, const TextureResult &tex, TexFormat f);
 // Writes a DDS file (BC1 only).
-void write_dds(const std::string &path, const TextureResult &tex);
+void write_dds(const std::string &path, const TextureResult &tex, TexFormat f);
 void write_ppm(const std::string &path, const std::vector<uint8_t> &rgb, uint32_t w, uint32_t h);
 // Reads an 8-bit binary PPM (P6).
 bool read_ppm(const std::string &path, std::vector<uint8_t> &rgb, uint32_t &w, uint32_t &h);

@@ -8,6 +8,7 @@
 # gputex_verify_ll_*: also the LL bands, used as images (mips), against -reduce 1..3, for
 #   the layouts the pipeline supports.
 # gputex_{bc1,etc2}_*: the whole pipeline runs and writes a KTX file.
+# gputex_{bc3,etc2a}_*: the same with alpha, which must come out right (-expect_alpha_psnr).
 # gputex_reject_*: a layout the pipeline does not support fails cleanly.
 set(_GT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/conformance_data")
 foreach(_s ds0_ht_01_b11.j2k ds0_ht_06_b11.j2k ds1_ht_05_b11.j2k p1_05.j2k p1_06.j2k hifi_p1_02.j2k
@@ -24,6 +25,19 @@ foreach(_s ds0_ht_01_b11.j2k hifi_p1_02.j2k kodim23_mono.j2c u10_part15_lossless
     add_test(NAME gputex_${_f}_${_n}
              COMMAND open_htj2k_gputex -i ${_GT_DIR}/${_s} -format ${_f}
                      -o ${CMAKE_CURRENT_BINARY_DIR}/gputex_${_f}_${_n}.ktx)
+  endforeach()
+endforeach()
+# Alpha (BC3, ETC2 RGBA8 with EAC alpha) from the alpha component: RGBA (lossy and lossless)
+# and grey + alpha streams the encoder made (tests/data/gputex_*.j2c: a 256 x 192 crop of
+# kodim23 with an alpha plane of a ramp, a soft ring, hard edges and a half-transparent band).
+# Mip 0's alpha against the library's decode: lossless alpha within the encoders' error
+# (>= 55 dB), lossy above 45 dB.
+set(_GT_DATA "${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
+foreach(_s gputex_rgba gputex_rgba_lossless gputex_grey_alpha)
+  foreach(_f bc3 etc2a)
+    add_test(NAME gputex_${_f}_${_s}
+             COMMAND open_htj2k_gputex -i ${_GT_DATA}/${_s}.j2c -format ${_f} -compare -expect_alpha_psnr 45
+                     -o ${CMAKE_CURRENT_BINARY_DIR}/gputex_${_f}_${_s}.ktx)
   endforeach()
 endforeach()
 # Tiles that do not start on multiples of 8 pixels: texture blocks would span tiles.
@@ -63,6 +77,19 @@ foreach(_bp IN LISTS _GT_BACKENDS)
         add_test(NAME gputex_${_pfx}_fused_${_f}_${_n}
                  COMMAND open_htj2k_gputex -backend ${_be} -i ${_GT_DIR}/${_s} -format ${_f} -gpu_verify_fused)
         set_tests_properties(gputex_${_pfx}_fused_${_f}_${_n} PROPERTIES SKIP_RETURN_CODE 77)
+      endforeach()
+    endforeach()
+    # Alpha on the GPU (the alpha component's HT blocks, synthesis, pixels, coarse images,
+    # shaders/alpha.slang) against the CPU pipeline: lossy and lossless RGBA, grey + alpha;
+    # HT blocks decoded on the GPU and on the CPU.
+    foreach(_s gputex_rgba gputex_rgba_lossless gputex_grey_alpha)
+      foreach(_f bc3 etc2a)
+        foreach(_d gpu cpu)
+          add_test(NAME gputex_${_pfx}_fused_${_f}_${_s}_${_d}
+                   COMMAND open_htj2k_gputex -backend ${_be} -i ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/${_s}.j2c
+                           -format ${_f} -gpu_verify_fused -${_d}_decode)
+          set_tests_properties(gputex_${_pfx}_fused_${_f}_${_s}_${_d} PROPERTIES SKIP_RETURN_CODE 77)
+        endforeach()
       endforeach()
     endforeach()
     # The GPU HT block decoder (stage 2, shaders/ht_decode.slang) against the library's,

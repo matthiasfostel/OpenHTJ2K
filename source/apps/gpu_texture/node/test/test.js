@@ -35,6 +35,20 @@ function makePpm(file, w, h, seed) {
   fs.writeFileSync(file, Buffer.concat([Buffer.from(`P6\n${w} ${h}\n255\n`), px]));
 }
 
+// An alpha plane: a ramp, a soft disc and hard-edged squares, as a PGM.
+function makePgm(file, w, h) {
+  const px = Buffer.alloc(w * h);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const r = Math.hypot(x - w / 2, y - h / 2);
+      let a = r < w / 6 ? 0 : r < w / 4 ? ((r - w / 6) * 255) / (w / 12) : (x * 255) / w;
+      if (y > (3 * h) / 4) a = (x >> 4) % 2 === 0 ? 255 : 0;
+      px[y * w + x] = Math.max(0, Math.min(255, Math.round(a)));
+    }
+  }
+  fs.writeFileSync(file, Buffer.concat([Buffer.from(`P5\n${w} ${h}\n255\n`), px]));
+}
+
 // The mip levels of a KTX 1.1 file (one face, one array layer).
 function readKtx(file) {
   const b = fs.readFileSync(file);
@@ -58,18 +72,26 @@ for (const [name, w, h, args] of [
   ['ht_lossless', 192, 128, ['Creversible=yes']],
   ['ht_tiles', 256, 256, ['Qfactor=80', 'Stiles={128,128}']],
   ['ht_npot', 200, 120, ['Qfactor=85']],
+  ['ht_rgba', 192, 160, ['Qfactor=90']],  // with an alpha component
 ]) {
   const ppm = path.join(tmp, name + '.ppm');
   makePpm(ppm, w, h, w * 7 + h);
+  let input = ppm;
+  if (name === 'ht_rgba') {
+    const pgm = path.join(tmp, name + '_alpha.pgm');
+    makePgm(pgm, w, h);
+    input = `${ppm},${pgm}`;
+  }
   const cs = path.join(tmp, name + '.j2c');
-  execFileSync(encTool, ['-i', ppm, '-o', cs, ...args], { stdio: 'ignore' });
+  execFileSync(encTool, ['-i', input, '-o', cs, ...args], { stdio: 'ignore' });
   streams.push({ name, file: cs, w, h });
 }
 
 async function main() {
   const i = info();
   console.log('addon', i.version, 'backends', i.backends.join(',') || '(none)', 'testing', backend);
-  for (const format of ['bc1', 'etc2']) {
+  for (const format of ['bc1', 'etc2', 'bc3', 'etc2a']) {
+    const blockBytes = format === 'bc3' || format === 'etc2a' ? 16 : 8;
     const enc = new Encoder({ format, backend });
     if (enc.format !== format) fail(`format property ${enc.format}`);
     if (backend === 'cpu' && enc.device !== null) fail(`cpu backend has a device: ${enc.device}`);
@@ -87,7 +109,7 @@ async function main() {
         if (r.mips.length !== want.mips.length) fail(`${label}: ${r.mips.length} mips, tool ${want.mips.length}`);
         r.mips.forEach((m, k) => {
           const bw = Math.ceil(m.width / 4), bh = Math.ceil(m.height / 4);
-          if (m.data.length !== bw * bh * 8) fail(`${label} mip ${k}: ${m.data.length} bytes for ${m.width}x${m.height}`);
+          if (m.data.length !== bw * bh * blockBytes) fail(`${label} mip ${k}: ${m.data.length} bytes for ${m.width}x${m.height}`);
           if (want.mips[k] && Buffer.compare(m.data, want.mips[k]) !== 0) fail(`${label} mip ${k}: blocks differ from the tool`);
         });
         if (reduce === 0 && (r.width !== s.w || r.height !== s.h)) fail(`${label}: size ${r.width}x${r.height}`);

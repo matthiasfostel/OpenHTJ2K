@@ -100,7 +100,16 @@ void check(VkResult r, const char *what) {
 }
 
 VkFormat vk_format(BlockFormat f) {
-  return f == BlockFormat::BC1_RGB ? VK_FORMAT_BC1_RGB_UNORM_BLOCK : VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK;
+  switch (f) {
+    case BlockFormat::BC1_RGB:
+      return VK_FORMAT_BC1_RGB_UNORM_BLOCK;
+    case BlockFormat::BC3_RGBA:
+      return VK_FORMAT_BC3_UNORM_BLOCK;
+    case BlockFormat::ETC2_RGBA8:
+      return VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK;
+    default:
+      return VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK;
+  }
 }
 
 // Copies n bytes with streaming (non-temporal) stores where the CPU has them: for

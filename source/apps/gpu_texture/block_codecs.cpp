@@ -623,4 +623,223 @@ void etc2_encode_reference(const BlockPixels &px, uint8_t out[8]) {
   if (e < best) std::memcpy(out, cand, 8);
 }
 
+/********************************************************************************
+ * Alpha blocks: BC3 and EAC (ETC2 RGBA8)
+ *******************************************************************************/
+uint8_t alpha8(float a) {
+  const float c = a < 0.0f ? 0.0f : (a > 255.0f ? 255.0f : a);
+  return static_cast<uint8_t>(std::floor(c + 0.5f));
+}
+
+namespace {
+// The eight values of a BC3 alpha block.
+void bc3_values(int a0, int a1, int v[8]) {
+  v[0] = a0;
+  v[1] = a1;
+  if (a0 > a1) {
+    for (int k = 1; k <= 6; ++k) v[k + 1] = ((7 - k) * a0 + k * a1 + 3) / 7;
+  } else {
+    for (int k = 1; k <= 4; ++k) v[k + 1] = ((5 - k) * a0 + k * a1 + 2) / 5;
+    v[6] = 0;
+    v[7] = 255;
+  }
+}
+// Sum of squared errors with each pixel at its nearest value; idx gets the choices.  Stops
+// (returning limit) once the sum reaches limit.
+int alpha_fit(const uint8_t a[16], const int v[8], uint8_t idx[16], int limit) {
+  int sse = 0;
+  for (int i = 0; i < 16; ++i) {
+    int best = 1 << 30, bi = 0;
+    for (int k = 0; k < 8; ++k) {
+      const int d = static_cast<int>(a[i]) - v[k];
+      if (d * d < best) {
+        best = d * d;
+        bi   = k;
+      }
+    }
+    idx[i] = static_cast<uint8_t>(bi);
+    sse += best;
+    if (sse >= limit) return limit;
+  }
+  return sse;
+}
+// The weight of a0 in each BC3 value (the 6-value mode's 0 and 255: none, -1).
+int bc3_weight7(bool mode8, int k) {  // in sevenths (8 values) or fifths (6 values)
+  if (k == 0) return mode8 ? 7 : 5;
+  if (k == 1) return 0;
+  if (mode8) return 8 - k;
+  return k < 6 ? 6 - k : -1;
+}
+// Tries BC3 endpoints (a0, a1), keeping the best.
+struct Bc3Best {
+  int sse = 1 << 30, a0 = 0, a1 = 0;
+  uint8_t idx[16] = {0};
+};
+void bc3_try(const uint8_t a[16], int a0, int a1, Bc3Best &b) {
+  if (a0 < 0 || a0 > 255 || a1 < 0 || a1 > 255) return;
+  int v[8];
+  uint8_t idx[16];
+  bc3_values(a0, a1, v);
+  const int e = alpha_fit(a, v, idx, b.sse);
+  if (e < b.sse) {
+    b.sse = e;
+    b.a0  = a0;
+    b.a1  = a1;
+    std::memcpy(b.idx, idx, 16);
+  }
+}
+// Floor of p / q for q > 0.
+int floor_div(int p, int q) { return p >= 0 ? p / q : -((-p + q - 1) / q); }
+// Least-squares endpoints for the best one's indices (same mode), rounded, and their
+// neighbours.  Integer arithmetic (as the GPU kernels run it): with weights in sevenths or
+// fifths, every sum stays below 2^31.
+void bc3_refine(const uint8_t a[16], bool mode8, Bc3Best &b) {
+  const int den = mode8 ? 7 : 5;
+  int aa = 0, ab = 0, bb = 0, ax = 0, bx = 0;
+  for (int i = 0; i < 16; ++i) {
+    const int w = bc3_weight7(mode8, b.idx[i]);
+    if (w < 0) continue;
+    const int wb = den - w;
+    aa += w * w;
+    ab += w * wb;
+    bb += wb * wb;
+    ax += w * a[i];
+    bx += wb * a[i];
+  }
+  const int det = aa * bb - ab * ab;  // >= 0
+  if (det == 0) return;
+  // a0 = den (ax bb - bx ab) / det, a1 = den (bx aa - ax ab) / det, rounded half up.
+  const int c0 = floor_div(2 * den * (ax * bb - bx * ab) + det, 2 * det);
+  const int c1 = floor_div(2 * den * (bx * aa - ax * ab) + det, 2 * det);
+  for (int d0 = -1; d0 <= 1; ++d0)
+    for (int d1 = -1; d1 <= 1; ++d1) {
+      const int a0 = c0 + d0, a1 = c1 + d1;
+      if ((a0 > a1) == mode8) bc3_try(a, a0, a1, b);
+    }
+}
+const int kEacTable[16][8] = {
+    {-3, -6, -9, -15, 2, 5, 8, 14}, {-3, -7, -10, -13, 2, 6, 9, 12}, {-2, -5, -8, -13, 1, 4, 7, 12},
+    {-2, -4, -6, -13, 1, 3, 5, 12}, {-3, -6, -8, -12, 2, 5, 7, 11},  {-3, -7, -9, -11, 2, 6, 8, 10},
+    {-4, -7, -8, -11, 3, 6, 7, 10}, {-3, -5, -8, -11, 2, 4, 7, 10},  {-2, -6, -8, -10, 1, 5, 7, 9},
+    {-2, -5, -8, -10, 1, 4, 7, 9},  {-2, -4, -8, -10, 1, 3, 7, 9},   {-2, -5, -7, -10, 1, 4, 6, 9},
+    {-3, -4, -7, -10, 2, 3, 6, 9},  {-1, -2, -3, -10, 0, 1, 2, 9},   {-4, -6, -8, -9, 3, 5, 7, 8},
+    {-3, -5, -7, -9, 2, 4, 6, 8}};
+void eac_values(int base, int mult, int table, int v[8]) {
+  for (int k = 0; k < 8; ++k) {
+    const int x = base + kEacTable[table][k] * mult;
+    v[k]        = x < 0 ? 0 : (x > 255 ? 255 : x);
+  }
+}
+}  // namespace
+
+void bc3_alpha_encode(const uint8_t a[16], uint8_t out[8]) {
+  int mn = 255, mx = 0, mn6 = 255, mx6 = 0;
+  bool ext = false;  // a pixel at 0 or 255
+  for (int i = 0; i < 16; ++i) {
+    mn = std::min(mn, static_cast<int>(a[i]));
+    mx = std::max(mx, static_cast<int>(a[i]));
+    if (a[i] == 0 || a[i] == 255) {
+      ext = true;
+    } else {
+      mn6 = std::min(mn6, static_cast<int>(a[i]));
+      mx6 = std::max(mx6, static_cast<int>(a[i]));
+    }
+  }
+  Bc3Best b;
+  b.a0 = b.a1 = mn;
+  if (mn == mx) {
+    b.sse = 0;  // one value: a0 = a1, every index 0
+  } else {
+    // 8 values: endpoints around the block's range, then least squares.
+    Bc3Best b8;
+    for (int d0 = -2; d0 <= 2; ++d0)
+      for (int d1 = -2; d1 <= 2; ++d1)
+        if (mx + d0 > mn + d1) bc3_try(a, mx + d0, mn + d1, b8);
+    for (int it = 0, prev = -1; it < 4 && b8.sse > 0 && b8.sse != prev; ++it) {
+      prev = b8.sse;
+      bc3_refine(a, true, b8);
+    }
+    b = b8;
+    // 6 values plus exact 0 and 255, around the range of the other pixels.
+    if (ext && b.sse > 0) {
+      Bc3Best b6 = b;
+      if (mn6 > mx6) mn6 = mx6 = 0;  // only 0s and 255s
+      for (int d0 = -2; d0 <= 2; ++d0)
+        for (int d1 = -2; d1 <= 2; ++d1)
+          if (mn6 + d0 <= mx6 + d1) bc3_try(a, mn6 + d0, mx6 + d1, b6);
+      for (int it = 0, prev = -1; it < 4 && b6.sse > 0 && b6.a0 <= b6.a1 && b6.sse != prev; ++it) {
+        prev = b6.sse;
+        bc3_refine(a, false, b6);
+      }
+      b = b6;
+    }
+  }
+  out[0]        = static_cast<uint8_t>(b.a0);
+  out[1]        = static_cast<uint8_t>(b.a1);
+  uint64_t bits = 0;
+  for (int i = 0; i < 16; ++i) bits |= static_cast<uint64_t>(b.idx[i] & 7) << (3 * i);
+  for (int k = 0; k < 6; ++k) out[2 + k] = static_cast<uint8_t>(bits >> (8 * k));
+}
+
+void bc3_alpha_decode(const uint8_t in[8], uint8_t a[16]) {
+  int v[8];
+  bc3_values(in[0], in[1], v);
+  uint64_t bits = 0;
+  for (int k = 0; k < 6; ++k) bits |= static_cast<uint64_t>(in[2 + k]) << (8 * k);
+  for (int i = 0; i < 16; ++i) a[i] = static_cast<uint8_t>(v[(bits >> (3 * i)) & 7]);
+}
+
+void eac_alpha_encode(const uint8_t a[16], uint8_t out[8]) {
+  int mn = 255, mx = 0;
+  for (int i = 0; i < 16; ++i) {
+    mn = std::min(mn, static_cast<int>(a[i]));
+    mx = std::max(mx, static_cast<int>(a[i]));
+  }
+  int best = 1 << 30, bbase = mn, bmult = 1, btab = 13;
+  uint8_t bidx[16];
+  std::memset(bidx, 4, sizeof(bidx));  // table 13, index 4: modifier 0
+  if (mn != mx) {
+    int v[8];
+    uint8_t idx[16];
+    for (int t = 0; t < 16 && best > 0; ++t) {
+      const int lo = kEacTable[t][3], hi = kEacTable[t][7];  // the extreme modifiers
+      const int m_fit = (mx - mn) / (hi - lo);
+      for (int m = std::max(1, m_fit - 1); m <= std::min(15, m_fit + 2); ++m) {
+        // The base that centres the table's span on the block's range, and around it.
+        const int b = (2 * (mx + mn) - (hi + lo) * m * 2 + 2) / 4;
+        for (int db = -2; db <= 2; ++db) {
+          const int base = b + db;
+          if (base < 0 || base > 255) continue;
+          eac_values(base, m, t, v);
+          const int e = alpha_fit(a, v, idx, best);
+          if (e < best) {
+            best  = e;
+            bbase = base;
+            bmult = m;
+            btab  = t;
+            std::memcpy(bidx, idx, 16);
+          }
+        }
+      }
+    }
+  }
+  uint64_t w = (static_cast<uint64_t>(bbase) << 56) | (static_cast<uint64_t>(bmult) << 52)
+               | (static_cast<uint64_t>(btab) << 48);
+  // Pixel indices column by column (pixel (x, y) is the (4 x + y)-th), the first in the
+  // highest bits.
+  for (int x = 0; x < 4; ++x)
+    for (int y = 0; y < 4; ++y)
+      w |= static_cast<uint64_t>(bidx[4 * y + x]) << (45 - 3 * (4 * x + y));
+  for (int k = 0; k < 8; ++k) out[k] = static_cast<uint8_t>(w >> (56 - 8 * k));
+}
+
+void eac_alpha_decode(const uint8_t in[8], uint8_t a[16]) {
+  uint64_t w = 0;
+  for (int k = 0; k < 8; ++k) w = (w << 8) | in[k];
+  int v[8];
+  eac_values(static_cast<int>(w >> 56), static_cast<int>((w >> 52) & 15), static_cast<int>((w >> 48) & 15), v);
+  for (int x = 0; x < 4; ++x)
+    for (int y = 0; y < 4; ++y) a[4 * y + x] = static_cast<uint8_t>(v[(w >> (45 - 3 * (4 * x + y))) & 7]);
+}
+
 }  // namespace gputex

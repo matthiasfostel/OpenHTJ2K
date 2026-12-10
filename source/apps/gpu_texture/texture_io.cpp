@@ -27,8 +27,10 @@ void write_ktx(const std::string &path, const TextureResult &tex, TexFormat f) {
   put32(b, 0);                                        // glType (compressed)
   put32(b, 1);                                        // glTypeSize
   put32(b, 0);                                        // glFormat (compressed)
-  put32(b, f == TexFormat::BC1 ? 0x83F0u : 0x9274u);  // glInternalFormat
-  put32(b, 0x1907);                                   // glBaseInternalFormat: GL_RGB
+  // glInternalFormat: COMPRESSED_RGB_S3TC_DXT1, COMPRESSED_RGB8_ETC2,
+  // COMPRESSED_RGBA_S3TC_DXT5, COMPRESSED_RGBA8_ETC2_EAC; glBaseInternalFormat RGB / RGBA.
+  put32(b, f == TexFormat::BC1 ? 0x83F0u : f == TexFormat::ETC2 ? 0x9274u : f == TexFormat::BC3 ? 0x83F3u : 0x9278u);
+  put32(b, format_has_alpha(f) ? 0x1908u : 0x1907u);
   put32(b, tex.width);
   put32(b, tex.height);
   put32(b, 0);  // depth
@@ -38,12 +40,13 @@ void write_ktx(const std::string &path, const TextureResult &tex, TexFormat f) {
   put32(b, 0);  // key/value bytes
   for (const MipLevel &m : tex.mips) {
     put32(b, static_cast<uint32_t>(m.blocks.size()));
-    b.insert(b.end(), m.blocks.begin(), m.blocks.end());  // 8-byte blocks keep 4-byte alignment
+    b.insert(b.end(), m.blocks.begin(), m.blocks.end());  // 8- or 16-byte blocks keep 4-byte alignment
   }
   save(path, b);
 }
 
-void write_dds(const std::string &path, const TextureResult &tex) {
+void write_dds(const std::string &path, const TextureResult &tex, TexFormat f) {
+  if (f != TexFormat::BC1 && f != TexFormat::BC3) throw std::runtime_error("DDS output is for BC1 and BC3 only");
   std::vector<uint8_t> b = {'D', 'D', 'S', ' '};
   const uint32_t top     = static_cast<uint32_t>(tex.mips.empty() ? 0 : tex.mips[0].blocks.size());
   put32(b, 124);  // header size
@@ -56,7 +59,7 @@ void write_dds(const std::string &path, const TextureResult &tex) {
   for (int k = 0; k < 11; ++k) put32(b, 0);  // reserved
   put32(b, 32);                              // pixel format size
   put32(b, 0x4);                             // DDPF_FOURCC
-  b.insert(b.end(), {'D', 'X', 'T', '1'});
+  b.insert(b.end(), {'D', 'X', 'T', static_cast<uint8_t>(f == TexFormat::BC3 ? '5' : '1')});
   for (int k = 0; k < 5; ++k) put32(b, 0);
   put32(b, 0x1000 | (tex.mips.size() > 1 ? 0x400008u : 0u));  // caps
   for (int k = 0; k < 4; ++k) put32(b, 0);

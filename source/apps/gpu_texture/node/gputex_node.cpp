@@ -136,7 +136,18 @@ bool get_bool(napi_env env, napi_value obj, const char *name, bool *out) {
   return napi_get_value_bool(env, v, out) == napi_ok;
 }
 
-std::string format_name(TexFormat f) { return f == TexFormat::BC1 ? "bc1" : "etc2"; }
+std::string format_id(TexFormat f) {
+  switch (f) {
+    case TexFormat::BC1:
+      return "bc1";
+    case TexFormat::ETC2:
+      return "etc2";
+    case TexFormat::BC3:
+      return "bc3";
+    default:
+      return "etc2a";
+  }
+}
 
 void finalize_encoder(napi_env, void *data, void *) { delete static_cast<Encoder *>(data); }
 
@@ -156,8 +167,12 @@ napi_value encoder_new(napi_env env, napi_callback_info info) {
       enc->base.format = TexFormat::BC1;
     else if (f == "etc2")
       enc->base.format = TexFormat::ETC2;
+    else if (f == "bc3")
+      enc->base.format = TexFormat::BC3;
+    else if (f == "etc2a")
+      enc->base.format = TexFormat::ETC2_RGBA;
     else
-      err = "format must be 'bc1' or 'etc2'";
+      err = "format must be 'bc1', 'etc2', 'bc3' or 'etc2a'";
   }
   if (err.empty()) get_uint(env, opts, "threads", &enc->base.threads, err);
   if (err.empty()) get_bool(env, opts, "mips", &enc->base.mips);
@@ -233,7 +248,7 @@ napi_value encoder_format(napi_env env, napi_callback_info info) {
   napi_value self, out;
   napi_get_cb_info(env, info, nullptr, nullptr, &self, nullptr);
   Encoder *enc        = unwrap(env, self);
-  const std::string s = format_name(enc ? enc->base.format : TexFormat::BC1);
+  const std::string s = format_id(enc ? enc->base.format : TexFormat::BC1);
   napi_create_string_utf8(env, s.c_str(), s.size(), &out);
   return out;
 }
@@ -290,7 +305,7 @@ void complete(napi_env env, napi_status status, void *data) {
     napi_create_object(env, &out);
     set_num(env, out, "width", r.width);
     set_num(env, out, "height", r.height);
-    const std::string f = format_name(job->opt.format);
+    const std::string f = format_id(job->opt.format);
     napi_create_string_utf8(env, f.c_str(), f.size(), &str);
     napi_set_named_property(env, out, "format", str);
     napi_get_boolean(env, job->on_gpu, &b);

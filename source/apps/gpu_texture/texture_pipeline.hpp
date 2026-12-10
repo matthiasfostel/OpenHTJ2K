@@ -23,7 +23,25 @@
 
 namespace gputex {
 
-enum class TexFormat { BC1, ETC2 };
+// BC1 and ETC2 RGB8: 8-byte blocks, opaque.  BC3 (DXT5) and ETC2 RGBA8 (EAC alpha):
+// 16-byte blocks, an alpha block then the colour block, with the alpha from the codestream's
+// alpha component (component 3 of RGBA, 1 of grey + alpha; 255 where there is none).
+enum class TexFormat { BC1, ETC2, BC3, ETC2_RGBA };
+inline bool format_is_etc(TexFormat f) { return f == TexFormat::ETC2 || f == TexFormat::ETC2_RGBA; }
+inline bool format_has_alpha(TexFormat f) { return f == TexFormat::BC3 || f == TexFormat::ETC2_RGBA; }
+inline uint32_t block_bytes(TexFormat f) { return format_has_alpha(f) ? 16u : 8u; }
+inline const char *format_name(TexFormat f) {
+  switch (f) {
+    case TexFormat::BC1:
+      return "BC1";
+    case TexFormat::ETC2:
+      return "ETC2 RGB8";
+    case TexFormat::BC3:
+      return "BC3";
+    default:
+      return "ETC2 RGBA8";
+  }
+}
 enum class ChromaDetail { Skip, Auto, Full };
 enum class ChromaUpsample { Nearest, Synth };
 
@@ -68,22 +86,23 @@ struct PipelineOptions {
   bool upload_texture = true;
 };
 
-// A float RGB image (0..255), for the small coarse mips.
+// A float RGBA image (0..255), for the small coarse mips; alpha 255 unless set.
 struct RgbImage {
   uint32_t w = 0, h = 0;
   std::vector<float> d;
   void init(uint32_t aw, uint32_t ah) {
     w = aw;
     h = ah;
-    d.assign(static_cast<size_t>(w) * h * 3, 0.0f);
+    d.assign(static_cast<size_t>(w) * h * 4, 0.0f);
+    for (size_t i = 3; i < d.size(); i += 4) d[i] = 255.0f;
   }
-  float *px(uint32_t x, uint32_t y) { return &d[(static_cast<size_t>(y) * w + x) * 3]; }
-  const float *px(uint32_t x, uint32_t y) const { return &d[(static_cast<size_t>(y) * w + x) * 3]; }
+  float *px(uint32_t x, uint32_t y) { return &d[(static_cast<size_t>(y) * w + x) * 4]; }
+  const float *px(uint32_t x, uint32_t y) const { return &d[(static_cast<size_t>(y) * w + x) * 4]; }
 };
 
 struct MipLevel {
   uint32_t width = 0, height = 0;
-  std::vector<uint8_t> blocks;  // 8 bytes per 4x4 block, row-major
+  std::vector<uint8_t> blocks;  // block_bytes(format) per 4x4 block, row-major
 };
 
 struct PipelineStats {
@@ -116,6 +135,9 @@ TextureResult run_pipeline(const std::vector<uint8_t> &codestream, const Pipelin
 // bit), as the automatic settings (threads, strip_tail) tell Part 1 from HTJ2K.  Looks at
 // the first SOC + SIZ found in the first 64 KB (a bare codestream or a JP2/JPH file).
 bool codestream_is_ht(const std::vector<uint8_t> &codestream);
+// The alpha component of a codestream with ncomp components for opt.format: 1 of grey +
+// alpha, 3 of RGB + alpha, -1 for an opaque format or a codestream without one.
+int alpha_component(const PipelineOptions &opt, uint16_t ncomp);
 // opt.threads and opt.strip_tail with the automatic values resolved for this codestream.
 uint32_t pipeline_threads(const PipelineOptions &opt, bool ht);
 uint32_t pipeline_strip_tail(const PipelineOptions &opt, bool ht);
@@ -134,9 +156,11 @@ bool plan_codeblock(const PipelineOptions &opt, bool ycc, uint8_t nl,
 // Reference path for comparisons: encodes an 8-bit RGB image with the reference encoders,
 // including a box-filtered mip chain when mips is set.
 TextureResult encode_rgb_reference(const std::vector<uint8_t> &rgb, uint32_t w, uint32_t h, TexFormat f,
-                                   bool mips);
+                                   bool mips, const std::vector<uint8_t> *alpha = nullptr);
 
 // Decodes mip 0 of a texture to 8-bit RGB.
 std::vector<uint8_t> decode_texture(const MipLevel &m, TexFormat f);
+// The alpha of a mip, width * height bytes (255 for the opaque formats).
+std::vector<uint8_t> decode_alpha(const MipLevel &m, TexFormat f);
 
 }  // namespace gputex

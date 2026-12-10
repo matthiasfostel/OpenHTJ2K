@@ -31,7 +31,11 @@ namespace gpu {
 
 enum class BufferKind { Storage, Uniform };
 enum class BindingKind { Uniform, StorageRead, StorageReadWrite };
-enum class BlockFormat { BC1_RGB, ETC2_RGB8 };
+enum class BlockFormat { BC1_RGB, ETC2_RGB8, BC3_RGBA, ETC2_RGBA8 };
+inline uint32_t block_format_bytes(BlockFormat f) {
+  return f == BlockFormat::BC3_RGBA || f == BlockFormat::ETC2_RGBA8 ? 16u : 8u;
+}
+inline bool block_format_is_bc(BlockFormat f) { return f == BlockFormat::BC1_RGB || f == BlockFormat::BC3_RGBA; }
 
 using BufferId   = uint32_t;
 using PipelineId = uint32_t;

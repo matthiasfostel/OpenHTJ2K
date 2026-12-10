@@ -41,7 +41,9 @@ void usage(const char *prog) {
   std::printf(
       "%s: JPEG 2000 -> GPU texture (EXPERIMENTAL)\n"
       "USAGE: %s -i input.(j2c|j2k|jhc|jph) [-o output.(ktx|dds)] [options]\n\n"
-      "  -format bc1|etc2        texture format (default bc1)\n"
+      "  -format F               texture format (default bc1): bc1, etc2 (ETC2 RGB8), or with alpha\n"
+      "                          from the codestream's alpha component (RGBA: 4th; grey + alpha:\n"
+      "                          2nd; else opaque): bc3, etc2a (ETC2 RGBA8 with EAC alpha)\n"
       "  -chroma auto|skip|full  decoding of the finest-level chroma detail (default auto)\n"
       "  -chroma_bpc F           auto: decode a chroma code-block above F coded bits per\n"
       "                          coefficient (default 0.5)\n"
@@ -62,6 +64,7 @@ void usage(const char *prog) {
       "  -ppm file.ppm           write mip 0, decoded from the texture\n"
       "  -compare                also decode with the library and encode its pixels with the\n"
       "                          reference encoder; print PSNR and timings\n"
+      "  -expect_alpha_psnr DB   with -compare: fail if mip 0's alpha is below DB (tests)\n"
       "  -original file.ppm      with -compare: the source image, for PSNR against it\n"
       "  -verify                 check the wavelet synthesis against the library's decode\n"
       "  -verify_ll              also check the LL bands (as images) against -reduce 1..3\n"
@@ -107,9 +110,11 @@ double psnr(const std::vector<float> &a, const std::vector<uint8_t> &b) {
   return e == 0 ? 99.0 : 10.0 * std::log10(255.0 * 255.0 / e);
 }
 
-// The library's own decode (8-bit RGB or grey replicated), and its time.
+// The library's own decode (8-bit RGB or grey replicated), and its time; with alpha, also
+// that component (8-bit) where the format has one (else all 255).
 std::vector<uint8_t> library_decode(const std::vector<uint8_t> &cs, uint8_t reduce, uint32_t threads,
-                                    uint32_t &w, uint32_t &h, double &ms) {
+                                    uint32_t &w, uint32_t &h, double &ms, std::vector<uint8_t> *alpha = nullptr,
+                                    const PipelineOptions *opt = nullptr) {
   const auto t0 = std::chrono::steady_clock::now();
   open_htj2k::openhtj2k_decoder dec(cs.data(), cs.size(), reduce, threads);
   dec.parse();
@@ -123,13 +128,19 @@ std::vector<uint8_t> library_decode(const std::vector<uint8_t> &cs, uint8_t redu
   h  = H[0];
   const size_t nc = buf.size() >= 3 ? 3 : 1;
   std::vector<uint8_t> rgb(static_cast<size_t>(w) * h * 3);
+  auto to8 = [&](size_t c, size_t i) {
+    int32_t v = buf[c][i];
+    if (!S[c]) v = static_cast<int32_t>(std::lround(v * 255.0 / ((1 << D[c]) - 1)));
+    return static_cast<uint8_t>(std::min(255, std::max(0, v)));
+  };
   for (size_t i = 0; i < static_cast<size_t>(w) * h; ++i)
-    for (size_t k = 0; k < 3; ++k) {
-      const size_t c = nc == 3 ? k : 0;
-      int32_t v      = buf[c][i];
-      if (!S[c]) v = static_cast<int32_t>(std::lround(v * 255.0 / ((1 << D[c]) - 1)));
-      rgb[i * 3 + k] = static_cast<uint8_t>(std::min(255, std::max(0, v)));
-    }
+    for (size_t k = 0; k < 3; ++k) rgb[i * 3 + k] = to8(nc == 3 ? k : 0, i);
+  if (alpha != nullptr) {
+    alpha->assign(static_cast<size_t>(w) * h, 255);
+    const int ac = opt != nullptr ? alpha_component(*opt, static_cast<uint16_t>(buf.size())) : -1;
+    if (ac >= 0)
+      for (size_t i = 0; i < static_cast<size_t>(w) * h; ++i) (*alpha)[i] = to8(static_cast<size_t>(ac), i);
+  }
   for (int32_t *p : buf) delete[] p;
   return rgb;
 }
@@ -274,7 +285,7 @@ int bench(const std::vector<uint8_t> &cs, const PipelineOptions &opt, bool use_g
   for (const MipLevel &m : last.mips) rgba_bytes += size_t{m.width} * m.height * 4;
 
   std::printf("bench: %ux%u -> %s, %zu mips, %d runs after a warm-up: median (min) in ms\n", last.width,
-              last.height, opt.format == TexFormat::BC1 ? "BC1" : "ETC2", last.mips.size(), runs);
+              last.height, format_name(opt.format), last.mips.size(), runs);
   std::printf("  pipeline end to end             %9.2f (%.2f)\n", total.median(), total.min());
   std::printf(
       "    CPU: parse, CPU-decoded blocks %8.2f (%.2f)   threads %u%s%s\n", cpu.median(), cpu.min(),
@@ -581,7 +592,8 @@ int gpu_verify_fused(const std::vector<uint8_t> &cs, const PipelineOptions &opt_
     std::printf("mip count differs (GPU %zu, CPU %zu)\n", gpu.mips.size(), cpu.mips.size());
     return 1;
   }
-  const char *fname = opt.format == TexFormat::BC1 ? "BC1" : "ETC2";
+  const char *fname = format_name(opt.format);
+  const size_t bb    = block_bytes(opt.format);
   size_t rest_same = 0, rest_n = 0;
   for (size_t k = 0; k < cpu.mips.size(); ++k) {
     const MipLevel &gm = gpu.mips[k], &cm = cpu.mips[k];
@@ -591,9 +603,9 @@ int gpu_verify_fused(const std::vector<uint8_t> &cs, const PipelineOptions &opt_
       continue;
     }
     size_t same = 0;
-    for (size_t b = 0; b < gm.blocks.size(); b += 8)
-      if (std::memcmp(&gm.blocks[b], &cm.blocks[b], 8) == 0) ++same;
-    const size_t n = gm.blocks.size() / 8;
+    for (size_t b = 0; b < gm.blocks.size(); b += bb)
+      if (std::memcmp(&gm.blocks[b], &cm.blocks[b], bb) == 0) ++same;
+    const size_t n = gm.blocks.size() / bb;
     if (k > 4) {  // the rest in one line
       rest_same += same;
       rest_n += n;
@@ -611,6 +623,13 @@ int gpu_verify_fused(const std::vector<uint8_t> &cs, const PipelineOptions &opt_
       if (std::fabs(pg - pc) > 0.1) rc = 1;
     } else {
       std::printf("; PSNR GPU vs CPU texture %.2f dB", psnr(gd, cd));
+    }
+    // Alpha: the fp16 pixels between the GPU kernels can turn an alpha that rounds near a
+    // half step by 1 (lossy alpha); at least 50 dB, else something is broken.
+    if (format_has_alpha(opt.format)) {
+      const double pa = psnr(decode_alpha(gm, opt.format), decode_alpha(cm, opt.format));
+      std::printf("; alpha GPU vs CPU %.2f dB", pa);
+      if (pa < 50.0) rc = 1;
     }
     std::printf("\n");
   }
@@ -647,6 +666,7 @@ void print_stats(const PipelineStats &s) {
 int main(int argc, char *argv[]) {
   std::string in, out, ppm, original;
   PipelineOptions opt;
+  double expect_alpha_psnr = 0;  // -compare: fail if mip 0's alpha is below this (dB)
   bool compare = false, do_verify = false, verify_ll = false, do_gpu_verify = false, do_gpu_fused = false,
        do_gpu_decode = false, do_gpu_int16 = false, use_gpu = false;
   int bench_runs = 0;
@@ -669,6 +689,10 @@ int main(int argc, char *argv[]) {
         opt.format = TexFormat::BC1;
       else if (v == "etc2")
         opt.format = TexFormat::ETC2;
+      else if (v == "bc3")
+        opt.format = TexFormat::BC3;
+      else if (v == "etc2a" || v == "etc2_rgba")
+        opt.format = TexFormat::ETC2_RGBA;
       else {
         usage(argv[0]);
         return EXIT_FAILURE;
@@ -718,6 +742,8 @@ int main(int argc, char *argv[]) {
       ppm = next();
     else if (a == "-compare")
       compare = true;
+    else if (a == "-expect_alpha_psnr")
+      expect_alpha_psnr = std::stod(next());
     else if (a == "-original")
       original = next();
     else if (a == "-verify")
@@ -806,27 +832,30 @@ int main(int argc, char *argv[]) {
     } else {
       tex = run_pipeline(cs, opt);
     }
-    const char *fmtname = opt.format == TexFormat::BC1 ? "BC1" : "ETC2 RGB8";
+    const char *fmtname = format_name(opt.format);
     std::printf("%s: %ux%u -> %s, %zu mip level(s)\n", in.c_str(), tex.width, tex.height, fmtname,
                 tex.mips.size());
     print_stats(tex.stats);
     if (!out.empty()) {
       const bool dds = out.size() > 4 && out.substr(out.size() - 4) == ".dds";
-      if (dds && opt.format != TexFormat::BC1) throw std::runtime_error("DDS output is for BC1 only");
       if (dds)
-        write_dds(out, tex);
+        write_dds(out, tex, opt.format);
       else
         write_ktx(out, tex, opt.format);
     }
     const std::vector<uint8_t> mip0 = decode_texture(tex.mips[0], opt.format);
     if (!ppm.empty()) write_ppm(ppm, mip0, tex.width, tex.height);
 
+    bool compare_failed = false;
     if (compare) {
       uint32_t w, h;
       double t_lib;
-      const std::vector<uint8_t> lib = library_decode(cs, opt.reduce, opt.threads, w, h, t_lib);
-      const auto t0                  = std::chrono::steady_clock::now();
-      TextureResult reft             = encode_rgb_reference(lib, w, h, opt.format, false);
+      const bool has_alpha = format_has_alpha(opt.format);
+      std::vector<uint8_t> lib_a;
+      const std::vector<uint8_t> lib =
+          library_decode(cs, opt.reduce, opt.threads, w, h, t_lib, &lib_a, &opt);
+      const auto t0      = std::chrono::steady_clock::now();
+      TextureResult reft = encode_rgb_reference(lib, w, h, opt.format, false, &lib_a);
       const double t_ref =
           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
       const std::vector<uint8_t> ref0 = decode_texture(reft.mips[0], opt.format);
@@ -835,6 +864,15 @@ int main(int argc, char *argv[]) {
                   psnr(tex.mip0_rgb, lib));
       std::printf("  pipeline texture                 %6.2f\n", psnr(mip0, lib));
       std::printf("  full decode + reference encoder  %6.2f\n", psnr(ref0, lib));
+      if (has_alpha) {
+        const double pa = psnr(decode_alpha(tex.mips[0], opt.format), lib_a);
+        std::printf("  alpha: pipeline texture %6.2f, full decode + reference encoder %6.2f\n", pa,
+                    psnr(decode_alpha(reft.mips[0], opt.format), lib_a));
+        if (pa < expect_alpha_psnr) {
+          std::printf("alpha below the expected %.2f dB\n", expect_alpha_psnr);
+          compare_failed = true;
+        }
+      }
       std::printf(
           "  time: library decode %.2f ms + reference encode %.2f ms (mip 0 only) vs pipeline %.2f ms\n",
           t_lib, t_ref, tex.stats.t_total_ms);
@@ -842,9 +880,9 @@ int main(int argc, char *argv[]) {
       for (size_t k = 1; k < tex.mips.size() && k <= 4; ++k) {
         uint32_t rw, rh;
         double t_r;
-        std::vector<uint8_t> red;
+        std::vector<uint8_t> red, red_a;
         try {
-          red = library_decode(cs, static_cast<uint8_t>(opt.reduce + k), 1, rw, rh, t_r);
+          red = library_decode(cs, static_cast<uint8_t>(opt.reduce + k), 1, rw, rh, t_r, &red_a, &opt);
         } catch (std::exception &) {
           break;
         }
@@ -858,14 +896,26 @@ int main(int argc, char *argv[]) {
               a.push_back(dec[(static_cast<size_t>(y) * m.width + x) * 3 + q]);
               b.push_back(red[(static_cast<size_t>(y) * rw + x) * 3 + q]);
             }
-        const TextureResult rr          = encode_rgb_reference(red, rw, rh, opt.format, false);
+        const TextureResult rr          = encode_rgb_reference(red, rw, rh, opt.format, false, &red_a);
         const std::vector<uint8_t> rdec = decode_texture(rr.mips[0], opt.format);
         std::vector<uint8_t> c2;
         for (uint32_t y = 0; y < ch; ++y)
           for (uint32_t x = 0; x < cw; ++x)
             for (size_t q = 0; q < 3; ++q) c2.push_back(rdec[(static_cast<size_t>(y) * rw + x) * 3 + q]);
-        std::printf("  mip %zu (vs library decode at -reduce %zu): pipeline %6.2f, reference %6.2f\n", k,
+        std::printf("  mip %zu (vs library decode at -reduce %zu): pipeline %6.2f, reference %6.2f", k,
                     opt.reduce + k, psnr(a, b), psnr(c2, b));
+        if (has_alpha) {
+          const std::vector<uint8_t> da = decode_alpha(m, opt.format), ra = decode_alpha(rr.mips[0], opt.format);
+          std::vector<uint8_t> pa, qa, la;
+          for (uint32_t y = 0; y < ch; ++y)
+            for (uint32_t x = 0; x < cw; ++x) {
+              pa.push_back(da[static_cast<size_t>(y) * m.width + x]);
+              qa.push_back(ra[static_cast<size_t>(y) * rw + x]);
+              la.push_back(red_a[static_cast<size_t>(y) * rw + x]);
+            }
+          std::printf("; alpha %6.2f, reference %6.2f", psnr(pa, la), psnr(qa, la));
+        }
+        std::printf("\n");
       }
       if (!original.empty()) {
         std::vector<uint8_t> org;
@@ -880,6 +930,7 @@ int main(int argc, char *argv[]) {
         }
       }
     }
+    if (compare_failed) return EXIT_FAILURE;
   } catch (std::exception &e) {
     std::fprintf(stderr, "ERROR: %s\n", e.what());
     return EXIT_FAILURE;

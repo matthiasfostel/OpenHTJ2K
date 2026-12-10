@@ -1,7 +1,8 @@
 # JPEG 2000 → GPU texture pipeline (EXPERIMENTAL)
 
 `open_htj2k_gputex` turns a JPEG 2000 / HTJ2K codestream into a GPU block-compressed
-texture (BC1 or ETC2 RGB8, with mips) **from the wavelet coefficients**, without first
+texture (BC1 or ETC2 RGB8, or with alpha BC3 or ETC2 RGBA8, with mips) **from the wavelet
+coefficients**, without first
 decoding a full-resolution RGB bitmap. It is the CPU reference implementation of a GPU
 compute pipeline: every stage is written as the kernel it is meant to become, so the GPU
 port can be checked against it sample for sample.
@@ -22,7 +23,7 @@ codestream ─► 1 plan ─► 2 block decode ─► 3 coarse synthesis ─► 
 | 3 coarse | `Pipeline::tile` (stage 3) | Full-plane synthesis of the coarse levels: luma to LL2, chroma to LL1. Mips 2..NL come straight from the LL bands. |
 | 4 fused | `Pipeline::tile` (stage 4) | Per 32×32 region: the last two luma levels synthesized with a halo (4 samples for 9/7, 2 for 5/3); chroma synthesized from LL1 with zero detail where its finest detail was skipped; mip 0 and mip 1 blocks encoded at once. |
 | synthesis | `wavelet_synth.cpp` | Window synthesis with whole-sample symmetric extension; identical inside the window to synthesizing the whole tile. |
-| codecs | `block_codecs.cpp` | BC1 and ETC2 (individual, differential, planar) encoders, guided and reference, plus decoders. |
+| codecs | `block_codecs.cpp` | BC1 and ETC2 (individual, differential, planar) encoders, guided and reference, the BC3 and EAC alpha block encoders, plus decoders. |
 
 Only mips 2 and smaller (1/16 of the pixels and less) are assembled as small float images
 before encoding. Mip 0 and mip 1 exist only per region.
@@ -80,14 +81,59 @@ before encoding. Mip 0 and mip 1 exist only per region.
 ## Usage
 
 ```
-open_htj2k_gputex -i in.j2c -o out.ktx -format bc1|etc2 [-compare -original src.ppm]
-open_htj2k_gputex -i in.j2c -o out.dds -format bc1
+open_htj2k_gputex -i in.j2c -o out.ktx -format bc1|etc2|bc3|etc2a [-compare -original src.ppm]
+open_htj2k_gputex -i in.j2c -o out.dds -format bc1|bc3
 open_htj2k_gputex -i in.j2c -verify      # synthesis vs the library's decode
 ```
 
 `-compare` also decodes with the library, encodes those pixels with the reference
 encoder, and prints PSNR for mip 0 and for mips 1–4 against the library's `-reduce k`
-decode. `-h` lists the encoder switches used for the measurements below.
+decode (with alpha formats, also the alpha's PSNR). `-h` lists the encoder switches used
+for the measurements below.
+
+## Alpha: BC3 and ETC2 RGBA8
+
+`-format bc3` (DXT5) and `-format etc2a` (ETC2 RGBA8 with EAC alpha) write 16-byte blocks:
+an alpha block, then the colour block of BC1 / ETC2 RGB8 (BC3 always decodes its colour
+block in 4-colour mode; the BC1 encoders never use the 3-colour mode's black, so they serve
+as they are). The alpha comes from the codestream's alpha component: the 4th of an RGBA
+codestream, the 2nd of grey + alpha; a codestream without one gets alpha 255. The opaque
+formats no longer decode a 4th component at all (an RGBA stream as BC1: 139 of 221
+code-blocks decoded instead of 203).
+
+The alpha component goes through the pipeline like luma: its finest detail is never
+skipped (it is not chroma), it is synthesized to full resolution with the other luma-like
+components (on the GPU: a fourth tile buffer, which keeps the fused kernels at 8 storage
+buffers, WebGPU's baseline, and a fourth plane of fp16 pixels), and it takes no part in the
+wavelet hints, which guide the colour encoder. The coarse mips' images are RGBA.
+
+The alpha block encoders (`bc3_alpha_encode`, `eac_alpha_encode`; `shaders/alpha.slang`
+step for step) work on 8-bit alpha (rounded half up) with integer arithmetic only, so that
+the same alpha gives the same block on the CPU and the GPU:
+- BC3: the 8-value mode on endpoints around the block's range (±2), then least squares
+  (exact integer rounding, up to 4 rounds); where the block has a 0 or a 255, also the
+  6-value mode (exact 0 and 255) around the other pixels' range.
+- EAC: every table, with the multipliers around the one that spans the block's range
+  (−1 … +2) and bases around the centred one (±2), stopping a candidate once it is worse.
+Constant blocks and hard 0 / 255 edges come out exact; smooth ramps within a few per cent
+of the brute-force optimum; edges next to ramps leave some error (a local optimum the
+search does not leave), which on real alpha planes was negligible:
+
+| RGBA kodim23 + synthetic alpha, 768×512, HT Q90 | BC3 | ETC2 RGBA8 |
+|---|---|---|
+| mip 0 alpha, CPU pipeline / full decode + reference encoder | 61.44 / 61.44 dB | 60.84 / 60.84 dB |
+| mip 0 alpha, GPU pipeline | 60.89 dB | 60.36 dB |
+| mips 1–4 alpha (CPU = reference) | 53.6 / 48.3 / 43.0 / 38.4 | 53.6 / 48.4 / 44.0 / 37.6 |
+
+The GPU's alpha passes through fp16 between its two fused kernels: values near a half step
+can round the other way (lossy alpha only: lossless alpha planes give identical blocks on
+the CPU and the GPU, all 32,770). CPU cost per block: BC3 2.5 µs, EAC 7.8 µs.
+
+Tests: `gputex_{bc3,etc2a}_*` (CPU, alpha at least 45 dB against the library's decode),
+`gputex_{gpu,wgpu}_fused_{bc3,etc2a}_*` (GPU against CPU, HT blocks decoded on either: alpha
+within 50 dB), on `tests/data/gputex_rgba.j2c`, `gputex_rgba_lossless.j2c` and
+`gputex_grey_alpha.j2c` (a 256 × 192 crop of kodim23 with an alpha plane of a ramp, a soft
+ring, hard edges and a half-transparent band), and the Node test's RGBA stream.
 
 ## Node.js addon
 
@@ -118,7 +164,8 @@ needs the memory: at once (returns true), or when the running encode finishes (f
 
 CTest `gputex_node_cpu` (and `gputex_node_vulkan` /
 `gputex_node_webgpu`, labelled `gpu`) checks that the addon's blocks equal the tool's KTX for
-lossy, lossless, tiled and odd-sized HT streams, BC1 and ETC2, at reduce 0 and 1, plus
+lossy, lossless, tiled, odd-sized and RGBA HT streams, BC1, ETC2, BC3 and ETC2 RGBA8, at
+reduce 0 and 1, plus
 concurrent encodes, kept buffers and their release, options and errors.
 
 ## Verification
@@ -415,7 +462,8 @@ claim to test is the GPU port.
 ## Limitations
 
 - At least 2 decomposition levels.
-- 1 or 3 components; a 4th (alpha) is ignored.
+- 1 or 3 colour components, and an alpha component for BC3 / ETC2 RGBA8 (grey + alpha, or
+  RGB + alpha); further components are ignored.
 - Components must not be subsampled (no 4:2:0 / 4:2:2 yet).
 - Tiles must start on multiples of 8 pixels.
 - No ATK / DFS.
@@ -427,6 +475,5 @@ claim to test is the GPU port.
    `emdawnwebgpu` port), and timings on real GPUs (including the stage 2 kernel's
    occupancy).
 2. Add 4:2:0 input: chroma is already handled at LL1.
-3. Add alpha (BC3 / ETC2 RGBA8 with EAC).
-4. Add BC7 mode 6 and ASTC 4×4 targets.
-5. Allow tile layouts that are not multiples of 8 pixels, via per-tile block overlap.
+3. Add BC7 mode 6 and ASTC 4×4 targets.
+4. Allow tile layouts that are not multiples of 8 pixels, via per-tile block overlap.
