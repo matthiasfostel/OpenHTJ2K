@@ -36,8 +36,8 @@ struct CoarseParams {
   uint transformation, flags, refine, pad0;  // flags: 4 reference, 8 ETC2, 32 luma fit, 64 both flips
   uint src_off, src_w, src_h, pad1;          // downsample / encode: source image
   uint dst_off, dst_w, dst_h, pad2;          // gather / downsample: destination image
-  uint blk_off, bw, bh, pad3;                // encode: blocks (word offset), blocks per row and column
-  float planar_energy, pad4, pad5, pad6;
+  uint blk_off, bw, bh, hint2;               // encode: ...; where mip 2's hints start in hintbuf (~0u: none)
+  float planar_energy, flat_thr, pad5, pad6;
   // encode: the coarse mips of one dispatch, by workgroup z: {source image offset,
   // width | height << 16, block word offset, blocks per row | per column << 16}.
   uint4 mips[16];
@@ -51,6 +51,8 @@ struct CoarseParams {
 [[vk::binding(3, 0)]] StructuredBuffer<float> data2;
 [[vk::binding(4, 0)]] RWStructuredBuffer<float> images;
 [[vk::binding(5, 0)]] RWStructuredBuffer<uint> blocks;
+// The wavelet hints of mip 2's blocks (coarse_hints.slang), 5 floats per block.
+[[vk::binding(6, 0)]] RWStructuredBuffer<float> hintbuf;
 
 float fetch(PlaneDesc b, int x, int y) {
   uint i = b.offset + uint(y - b.y0) * b.stride + uint(x - b.x0);
@@ -143,14 +145,27 @@ void COARSE_ENTRY(uint3 id : SV_DispatchThreadID) {
   }
   bool ref  = (P.flags & 4) != 0;
   uint2 blk = uint2(0, 0);
+  // Mip 2 (z = 0) with its hints, as the CPU path encodes it; the smaller mips without.
+  bool hv = false, flat = false;
+  float e_hl = 0.0, e_lh = 0.0, e_hh = 0.0;
+  if (id.z == 0 && P.hint2 != 0xffffffffu) {
+    uint at        = P.hint2 + 5u * (id.y * bw + id.x);
+    e_hl           = hintbuf[at];
+    e_lh           = hintbuf[at + 1u];
+    e_hh           = hintbuf[at + 2u];
+    float ll_step  = hintbuf[at + 3u];
+    float e_chroma = hintbuf[at + 4u];
+    hv             = true;
+    flat           = (e_hl + e_lh + e_hh) < P.flat_thr && ll_step < P.flat_thr && e_chroma < P.flat_thr;
+  }
 #if !defined(ENC_BC1)
   if ((P.flags & 8) != 0)
     blk = ref ? etc2_encode_reference(p)
-              : etc2_encode_guided(p, false, false, 0.0, 0.0, 0.0, (P.flags & 32) != 0, (P.flags & 64) != 0,
+              : etc2_encode_guided(p, hv, flat, e_hl, e_lh, e_hh, (P.flags & 32) != 0, (P.flags & 64) != 0,
                                    P.planar_energy);
 #endif
 #if !defined(ENC_ETC2)
-  if ((P.flags & 8) == 0) blk = ref ? bc1_encode_reference(p) : bc1_encode_guided(p, int(P.refine), false);
+  if ((P.flags & 8) == 0) blk = ref ? bc1_encode_reference(p) : bc1_encode_guided(p, int(P.refine), hv && flat);
 #endif
   uint bi                     = id.y * bw + id.x;
   blocks[blk_off + 2 * bi]     = blk.x;

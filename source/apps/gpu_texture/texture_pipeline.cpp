@@ -53,9 +53,10 @@ void encode_block(const BlockPixels &px, const BlockHints &h, const PipelineOpti
   }
 }
 
-// Encodes a float image block by block (no hints), replicating edge pixels into partial
-// blocks.
-void encode_rgbf(const RgbF &img, const PipelineOptions &o, MipLevel &m) {
+// Encodes a float image block by block, replicating edge pixels into partial blocks; with
+// the blocks' hints (row-major) or none.
+void encode_rgbf(const RgbF &img, const PipelineOptions &o, MipLevel &m,
+                 const std::vector<BlockHints> *hints = nullptr) {
   m.width           = img.w;
   m.height          = img.h;
   const uint32_t bw = blocks_of(img.w), bh = blocks_of(img.h);
@@ -73,7 +74,8 @@ void encode_rgbf(const RgbF &img, const PipelineOptions &o, MipLevel &m) {
         px.b[i]          = p[2];
         px.y[i]          = luma(p[0], p[1], p[2]);
       }
-      encode_block(px, none, o, &m.blocks[(static_cast<size_t>(by) * bw + bx) * 8]);
+      const size_t bi = static_cast<size_t>(by) * bw + bx;
+      encode_block(px, hints != nullptr && bi < hints->size() ? (*hints)[bi] : none, o, &m.blocks[bi * 8]);
     }
 }
 
@@ -122,6 +124,7 @@ struct Pipeline {
   std::vector<int32_t> ox, oy;
   bool have_origin = false;
   std::vector<RgbF> deferred;                          // mips 2.. (index k)
+  std::vector<BlockHints> hints2;                      // mip 2's blocks (with hints, nl >= 4)
   std::map<uint16_t, std::vector<Rect>> chroma_rects;  // decoded finest chroma code-blocks
   double sink_ms = 0;
 
@@ -147,6 +150,7 @@ struct Pipeline {
       m.blocks.assign(static_cast<size_t>(blocks_of(m.width)) * blocks_of(m.height) * 8, 0);
       if (k >= 2) deferred[k].init(m.width, m.height);
     }
+    if (num_mips > 2) hints2.assign(static_cast<size_t>(blocks_of(res.mips[2].width)) * blocks_of(res.mips[2].height), BlockHints());
     if (o.capture_pixels) {
       res.mip0_rgb.assign(static_cast<size_t>(width) * height * 3, 0.0f);
       if (num_mips > 1)
@@ -293,6 +297,21 @@ struct Pipeline {
           float v[3] = {0, 0, 0};
           for (uint16_t c = 0; c < nc; ++c) v[c] = gk * planes[c][r].at(x, y);
           to_rgb(tc, v, img.px(static_cast<uint32_t>(tx), static_cast<uint32_t>(ty)));
+        }
+      }
+    }
+    // The hints of mip 2's blocks whose top-left pixel lies in this tile (hints(2, ...)
+    // reads the bands two and three levels below mip 2 and the LL four levels below).
+    if (o.use_hints && nl >= 4 && num_mips > 2) {
+      const uint8_t r    = static_cast<uint8_t>(nl - 2);
+      const uint32_t bw2 = blocks_of(res.mips[2].width), bh2 = blocks_of(res.mips[2].height);
+      for (uint32_t by = 0; by < bh2; ++by) {
+        const int32_t ay = oy[2] + static_cast<int32_t>(4 * by);
+        if (ay < tc[0].v0(r) || ay >= tc[0].v1(r)) continue;
+        for (uint32_t bx = 0; bx < bw2; ++bx) {
+          const int32_t ax = ox[2] + static_cast<int32_t>(4 * bx);
+          if (ax < tc[0].u0(r) || ax >= tc[0].u1(r)) continue;
+          hints2[static_cast<size_t>(by) * bw2 + bx] = hints(tc, planes, nl, 2, ax, ay);
         }
       }
     }
@@ -502,7 +521,7 @@ TextureResult run_pipeline(const std::vector<uint8_t> &codestream, const Pipelin
 
   // Coarse mips: from the LL bands, then (past the decomposition levels) box filtered.
   const auto t_def = Clock::now();
-  encode_coarse_mips(P.deferred, P.nl_expected, opt, res);
+  encode_coarse_mips(P.deferred, P.nl_expected, opt, res, P.hints2.empty() ? nullptr : &P.hints2);
   res.stats.t_deferred_ms = ms_since(t_def);
   res.stats.t_total_ms    = ms_since(t_start);
   res.stats.t_decode_ms   = res.stats.t_total_ms - P.sink_ms - res.stats.t_deferred_ms;
@@ -510,10 +529,10 @@ TextureResult run_pipeline(const std::vector<uint8_t> &codestream, const Pipelin
 }
 
 void encode_coarse_mips(std::vector<RgbImage> &deferred, uint32_t nl, const PipelineOptions &opt,
-                        TextureResult &res) {
+                        TextureResult &res, const std::vector<BlockHints> *hints2) {
   for (uint32_t k = 2; k < res.mips.size(); ++k) {
     if (k > nl) deferred[k] = downsample(deferred[k - 1]);
-    encode_rgbf(deferred[k], opt, res.mips[k]);
+    encode_rgbf(deferred[k], opt, res.mips[k], k == 2 ? hints2 : nullptr);
   }
 }
 

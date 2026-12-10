@@ -107,9 +107,10 @@ struct TextureResult {
 TextureResult run_pipeline(const std::vector<uint8_t> &codestream, const PipelineOptions &opt);
 
 // Encodes mips 2.. of res from deferred[k] (the images made from the LL bands, k <= nl);
-// mips past nl are box-filtered from the one before.
+// mips past nl are box-filtered from the one before.  hints2: the wavelet hints of mip 2's
+// blocks (row-major), or null: then the coarse mips are encoded without hints.
 void encode_coarse_mips(std::vector<RgbImage> &deferred, uint32_t nl, const PipelineOptions &opt,
-                        TextureResult &res);
+                        TextureResult &res, const std::vector<BlockHints> *hints2 = nullptr);
 
 // Stage 1, the code-block plan: whether to decode a code-block.  ycc: the image uses the
 // colour transform; nl: the finest resolution decoded.

@@ -76,12 +76,16 @@ class FusedPass {
   size_t coarse_slot_size() const;
   Device &dev_;
   Options opt_;
-  PipelineId fused_, fenc_, gather_, downsample_, encode_;
+  PipelineId fused_, fenc_, gather_, downsample_, encode_, hints2_;
   GpuTile tile_;
   std::unique_ptr<GpuHtDecoder> ht_;
   double wait_ms_  = 0;
   BufferId params_ = UINT32_MAX, out_ = UINT32_MAX, blocks_ = UINT32_MAX;
   BufferId images_ = UINT32_MAX, cparams_ = UINT32_MAX, pix_ = UINT32_MAX, hint_ = UINT32_MAX;
+  BufferId hparams_ = UINT32_MAX;  // coarse_hints parameters, a slot per tile
+  size_t hslot_     = 0;
+  size_t hint2_     = SIZE_MAX;    // where mip 2's hints start in hint_ (floats), or none
+  void mip2_hints(uint16_t nc, bool ycc);
   uint32_t pitch0_ = 0, pitch1_ = 0, pix1_ = 0;  // the pixels between the fused kernels
   size_t cslot_ = 0;                             // next free slot of cparams_
   size_t fslot_ = 0;                             // next free slot of params_

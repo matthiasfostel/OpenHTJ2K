@@ -31,7 +31,8 @@ if(OPENHTJ2K_GPUTEX_VULKAN OR OPENHTJ2K_GPUTEX_WEBGPU)
   set(_gputex_kernels "synth.slang:synth_level" "fused.slang:fused_region" "fused_encode_bc1.slang:fused_encode_bc1"
                       "fused_encode_etc2.slang:fused_encode_etc2" "coarse.slang:coarse_gather"
                       "coarse.slang:coarse_downsample" "coarse_encode_bc1.slang:coarse_encode_bc1"
-                      "coarse_encode_etc2.slang:coarse_encode_etc2" "ht_decode.slang:ht_decode"
+                      "coarse_encode_etc2.slang:coarse_encode_etc2" "coarse_hints.slang:coarse_hints"
+                      "ht_decode.slang:ht_decode"
                       "ht_decode_small.slang:ht_decode_small" "ht_decode_cleanup.slang:ht_decode_cleanup"
                       "expand.slang:expand_int16")
   # Shader modules the kernels import.

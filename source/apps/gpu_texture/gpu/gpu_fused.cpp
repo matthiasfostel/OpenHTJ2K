@@ -56,13 +56,30 @@ struct CoarseParams {
   uint32_t transformation, flags, refine, pad0;
   uint32_t src_off, src_w, src_h, pad1;
   uint32_t dst_off, dst_w, dst_h, pad2;
-  uint32_t blk_off, bw, bh, pad3;
-  float planar_energy, pad4, pad5, pad6;
+  uint32_t blk_off, bw, bh, hint2;  // hint2: where mip 2's hints start in the hint buffer, ~0u: none
+  float planar_energy, flat_thr, pad5, pad6;
   // encode: the coarse mips of one dispatch, by workgroup z: {source image offset,
   // width | height << 16, block word offset, blocks per row | per column << 16}.
   uint32_t mips[16][4];
 };
 static_assert(sizeof(CoarseParams) == 512, "CoarseParams layout");
+
+// coarse_hints (shaders/coarse_hints.slang).
+struct HintComp {
+  PlaneDesc f[3], g[3], L;
+  float unit, gl;
+  uint32_t luma_like, pad;
+};
+struct HintParams {
+  HintComp comp[3];
+  int32_t u0, u1, v0, v1;
+  int32_t ox, oy;
+  uint32_t bx0, by0;
+  uint32_t nbx, nby, bw2, nc;
+  uint32_t base, pad0, pad1, pad2;
+};
+static_assert(sizeof(HintParams) == 784, "HintParams layout");
+constexpr size_t kHintSlots = 32;
 
 constexpr int32_t kRegion     = 32;
 constexpr size_t kFusedSlots  = 64;   // fused parameter slots per tile (dispatches of region rows)
@@ -90,12 +107,21 @@ FusedPass::FusedPass(Device &dev, const Options &opt) : dev_(dev), opt_(opt), ti
       opt_.format == TexFormat::ETC2 ? kernel_fused_encode_etc2() : kernel_fused_encode_bc1(), fl7);
   params_ = dev_.create_buffer(fused_slot() * kFusedSlots, BufferKind::Uniform);
   fp_.reset(new FusedParams());
-  const std::vector<BindingKind> &cl = fl;
+  // The coarse kernels: ... and the mip 2 hints (coarse_encode reads them).
+  const std::vector<BindingKind> cl = {BindingKind::Uniform,          BindingKind::StorageRead,
+                                       BindingKind::StorageRead,      BindingKind::StorageRead,
+                                       BindingKind::StorageReadWrite, BindingKind::StorageReadWrite,
+                                       BindingKind::StorageReadWrite};
   gather_                            = dev_.create_pipeline(kernel_coarse_gather(), cl);
   downsample_                        = dev_.create_pipeline(kernel_coarse_downsample(), cl);
   encode_                            = dev_.create_pipeline(
       opt_.format == TexFormat::ETC2 ? kernel_coarse_encode_etc2() : kernel_coarse_encode_bc1(), cl);
   cparams_ = dev_.create_buffer(coarse_slot_size() * kCoarseSlots, BufferKind::Uniform);
+  hints2_  = dev_.create_pipeline(kernel_coarse_hints(),
+                                  {BindingKind::Uniform, BindingKind::StorageRead, BindingKind::StorageRead,
+                                   BindingKind::StorageRead, BindingKind::StorageReadWrite});
+  const size_t a = dev_.uniform_alignment();
+  hparams_       = dev_.create_buffer((sizeof(HintParams) + a - 1) / a * a * kHintSlots, BufferKind::Uniform);
 }
 
 FusedPass::~FusedPass() {
@@ -106,6 +132,7 @@ FusedPass::~FusedPass() {
   if (pix_ != UINT32_MAX) dev_.destroy_buffer(pix_);
   if (hint_ != UINT32_MAX) dev_.destroy_buffer(hint_);
   if (cparams_ != UINT32_MAX) dev_.destroy_buffer(cparams_);
+  if (hparams_ != UINT32_MAX) dev_.destroy_buffer(hparams_);
 }
 
 void FusedPass::start(const open_htj2k::subband_tile_component &c0, uint8_t nl) {
@@ -150,10 +177,16 @@ void FusedPass::start(const open_htj2k::subband_tile_component &c0, uint8_t nl) 
   const size_t words = size_t{3} * pitch0_ * h0_ + size_t{3} * pitch1_ * (opt_.mips ? h1_ : 0);
   if (words > UINT32_MAX) throw std::runtime_error("image too large for 32-bit pixel offsets");
   pix_ = dev_.create_buffer(std::max<size_t>(words, 1) * 4, BufferKind::Storage);
-  // The hints between the fused kernels, 5 floats per block (when the encoder uses them):
-  // those of mip 0, then those of mip 1.
-  hint_ = dev_.create_buffer(
-      opt_.hints ? (size_t{bw0_} * bh0_ + size_t{bw1_} * bh1_) * 5 * sizeof(float) : 16, BufferKind::Storage);
+  // The hints between the kernels, 5 floats per block (when the encoder uses them): those of
+  // mip 0, of mip 1, then of mip 2 (coarse_hints, where there are the levels for them).
+  size_t nhint = opt_.hints ? (size_t{bw0_} * bh0_ + size_t{bw1_} * bh1_) * 5 : 4;
+  hint2_       = SIZE_MAX;
+  if (opt_.hints && nl >= 4 && num_mips_ > 2) {
+    const size_t bw2 = (std::max(1u, w0_ >> 2) + 3) / 4, bh2 = (std::max(1u, h0_ >> 2) + 3) / 4;
+    hint2_           = nhint;
+    nhint += bw2 * bh2 * 5;
+  }
+  hint_ = dev_.create_buffer(nhint * sizeof(float), BufferKind::Storage);
   images_  = dev_.create_buffer(std::max<size_t>(img, 1) * sizeof(float), BufferKind::Storage);
   started_ = true;
 }
@@ -451,9 +484,76 @@ void FusedPass::gather_coarse(uint16_t nc, bool ycc) {
                    {2, tdata(1), 0, 0},
                    {3, tdata(2), 0, 0},
                    {4, images_, 0, 0},
-                   {5, blocks_, 0, 0}},
+                   {5, blocks_, 0, 0},
+                   {6, hint_, 0, 0}},
                   (w + 15) / 16, (h + 15) / 16, 1);
   }
+  mip2_hints(nc, ycc);
+}
+
+// The hints of mip 2's blocks whose top-left pixel lies in this tile (coarse_hints).
+void FusedPass::mip2_hints(uint16_t nc, bool ycc) {
+  if (hint2_ == SIZE_MAX) return;
+  const uint8_t nl = nl_;
+  const uint8_t r2 = static_cast<uint8_t>(nl - 2), r3 = static_cast<uint8_t>(nl - 3),
+                r4 = static_cast<uint8_t>(nl - 4);
+  HintParams hp{};
+  for (uint16_t c = 0; c < nc; ++c) {
+    const TileComp &tc = tile_.comp(c);
+    HintComp &h        = hp.comp[c];
+    h.unit             = tc.to_sample() * tc.to_unorm8();
+    h.luma_like        = !ycc || c == 0 ? 1u : 0u;
+    if (h.luma_like != 0) {
+      for (uint8_t o = 1; o <= 3; ++o) {
+        h.f[o - 1] = tile_.band(c, r2, o);
+        h.g[o - 1] = tile_.band(c, r3, o);
+      }
+      h.L  = tile_.ll(c, r4);
+      h.gl = tc.ll_gain(r4);
+    } else {
+      h.L  = tile_.ll(c, r3);
+      h.gl = tc.ll_gain(r3);
+    }
+  }
+  // The tile at resolution nl - 2, as the LL plane there spans it.
+  const PlaneDesc ext = tile_.ll(0, r2);
+  hp.u0               = ext.x0;
+  hp.u1               = ext.x1;
+  hp.v0               = ext.y0;
+  hp.v1               = ext.y1;
+  hp.ox               = ox_[2];
+  hp.oy               = oy_[2];
+  const int32_t bw2 = static_cast<int32_t>((std::max(1u, w0_ >> 2) + 3) / 4);
+  const int32_t bh2 = static_cast<int32_t>((std::max(1u, h0_ >> 2) + 3) / 4);
+  // Blocks bx with ox + 4 bx in [u0, u1).
+  auto first = [](int32_t a, int32_t o) { return a <= o ? 0 : (a - o + 3) / 4; };
+  const int32_t bx0 = std::min(first(hp.u0, hp.ox), bw2), bx1 = std::min(first(hp.u1, hp.ox), bw2);
+  const int32_t by0 = std::min(first(hp.v0, hp.oy), bh2), by1 = std::min(first(hp.v1, hp.oy), bh2);
+  if (bx1 <= bx0 || by1 <= by0) return;
+  hp.bx0  = static_cast<uint32_t>(bx0);
+  hp.by0  = static_cast<uint32_t>(by0);
+  hp.nbx  = static_cast<uint32_t>(bx1 - bx0);
+  hp.nby  = static_cast<uint32_t>(by1 - by0);
+  hp.bw2  = static_cast<uint32_t>(bw2);
+  hp.nc   = nc;
+  hp.base = static_cast<uint32_t>(hint2_);
+  const size_t a    = dev_.uniform_alignment();
+  const size_t slot = (sizeof(HintParams) + a - 1) / a * a;
+  if (hslot_ >= kHintSlots) {
+    // Out of parameter slots: let the work so far finish first.
+    tile_.submit();
+    hslot_ = 0;
+  }
+  const size_t at = slot * hslot_++;
+  dev_.write_buffer(hparams_, at, &hp, sizeof(hp));
+  dev_.set_stage(GPU_STAGE_COARSE);
+  dev_.dispatch(hints2_,
+                {{0, hparams_, at, sizeof(hp)},
+                 {1, tdata(0), 0, 0},
+                 {2, tdata(1), 0, 0},
+                 {3, tdata(2), 0, 0},
+                 {4, hint_, 0, 0}},
+                (hp.nbx + 7) / 8, (hp.nby + 7) / 8, 1);
 }
 
 void FusedPass::finish() {
@@ -478,7 +578,8 @@ void FusedPass::finish() {
                    {2, tdata(1), 0, 0},
                    {3, tdata(2), 0, 0},
                    {4, images_, 0, 0},
-                   {5, blocks_, 0, 0}},
+                   {5, blocks_, 0, 0},
+                   {6, hint_, 0, 0}},
                   (cp.dst_w + 15) / 16, (cp.dst_h + 15) / 16, 1);
   }
   // Then every coarse mip's blocks in one dispatch (workgroup z: the mip).  One dispatch a
@@ -490,6 +591,8 @@ void FusedPass::finish() {
     cp.flags         = coarse_flags();
     cp.refine        = static_cast<uint32_t>(opt_.enc.refine_iters);
     cp.planar_energy = opt_.enc.planar_energy;
+    cp.flat_thr      = opt_.flat_threshold;
+    cp.hint2         = hint2_ != SIZE_MAX ? static_cast<uint32_t>(hint2_) : 0xffffffffu;
     uint32_t gx = 0, gy = 0;
     for (uint32_t k = 2; k < num_mips_ && k - 2 < 16; ++k) {
       const uint32_t w = std::max(1u, w0_ >> k), h = std::max(1u, h0_ >> k);
@@ -511,13 +614,15 @@ void FusedPass::finish() {
                    {2, tdata(1), 0, 0},
                    {3, tdata(2), 0, 0},
                    {4, images_, 0, 0},
-                   {5, blocks_, 0, 0}},
+                   {5, blocks_, 0, 0},
+                   {6, hint_, 0, 0}},
                   gx, gy, std::min<uint32_t>(num_mips_ - 2, 16));
   }
   const auto t_wait = Clock::now();
   dev_.submit();
   wait_ms_ += ms_since(t_wait);
   cslot_ = 0;
+  hslot_ = 0;
 }
 
 std::vector<uint8_t> FusedPass::blocks(uint32_t k) const {
@@ -632,7 +737,8 @@ TextureResult run_gpu_pipeline(const std::vector<uint8_t> &codestream, const Pip
     res.mips[k].width  = std::max(1u, res.width >> k);
     res.mips[k].height = std::max(1u, res.height >> k);
   }
-  // The coarse mips, encoded without hints (as on the CPU path).
+  // The coarse mips: mip 2 with its hints (where the image has the levels), the smaller ones
+  // without (as on the CPU path).
   const auto t_def = Clock::now();
   pass.finish();
   res.stats.t_deferred_ms = ms_since(t_def);

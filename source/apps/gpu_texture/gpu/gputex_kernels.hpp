@@ -17,6 +17,7 @@ KernelCode kernel_coarse_gather();
 KernelCode kernel_coarse_downsample();
 KernelCode kernel_coarse_encode_bc1();
 KernelCode kernel_coarse_encode_etc2();
+KernelCode kernel_coarse_hints();
 KernelCode kernel_ht_decode();
 KernelCode kernel_ht_decode_small();
 KernelCode kernel_ht_decode_cleanup();
