@@ -6,9 +6,14 @@
 // validates every kernel against the WebGPU rules when the pipeline is created.
 //
 // The Device interface maps onto WebGPU as follows:
-//  - write_buffer: queue.writeBuffer.  Like the Vulkan backend's mapped memory, a write
-//    reaches the GPU before the next submit's commands, so a buffer region is written once
-//    per batch (the callers keep to that: parameter slots).
+//  - write_buffer / write_rows: the bytes go straight into upload buffers that are mapped
+//    for writing (a pool of 8 MB buffers, mapped again once the GPU has copied from them),
+//    and a copy into the target is recorded in an upload command buffer that is submitted
+//    before the batch.  So, like the Vulkan backend's staging, a write reaches the GPU
+//    before the next batch's commands, and a buffer region is written once per batch (the
+//    callers keep to that: parameter slots).  queue.writeBuffer copied every write once more
+//    into Dawn's own staging memory (24 MB per 2048² image: ~4 ms on an RX 7800 XT).
+//  - zero_buffer: a clear in the upload command buffer.
 //  - dispatch: one compute pass per batch; WebGPU orders the dispatches of a pass that
 //    share buffers by itself (each dispatch is a usage scope).
 //  - read_buffer: a copy into a mappable staging buffer, submitted on its own, then mapped.
@@ -16,6 +21,9 @@
 //    transparent index), ETC2 is ETC2RGB8Unorm.  WebGPU wants compressed textures whose
 //    size is a multiple of the block size, so the base level is rounded up to 4; a copy
 //    whose block rows are not a multiple of 256 bytes goes row by row.
+//  - timing (adapters with timestamp queries): a timestamp (an empty compute pass that
+//    writes one at its end) where a batch starts, where its stage changes and where it ends,
+//    and around each upload command buffer; Dawn's timestamp quantization is turned off.
 
 #include <dlfcn.h>
 
@@ -23,6 +31,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -74,6 +83,7 @@ namespace {
   X(QueueRelease)                         \
   X(BufferMapAsync)                       \
   X(BufferGetConstMappedRange)            \
+  X(BufferGetMappedRange)                 \
   X(BufferUnmap)                          \
   X(BufferDestroy)                        \
   X(BufferRelease)                        \
@@ -85,6 +95,11 @@ namespace {
   X(CommandEncoderBeginComputePass)       \
   X(CommandEncoderCopyBufferToBuffer)     \
   X(CommandEncoderCopyBufferToTexture)    \
+  X(CommandEncoderClearBuffer)            \
+  X(CommandEncoderResolveQuerySet)        \
+  X(DeviceCreateQuerySet)                 \
+  X(QuerySetDestroy)                      \
+  X(QuerySetRelease)                      \
   X(CommandEncoderFinish)                 \
   X(CommandEncoderRelease)                \
   X(CommandBufferRelease)                 \
@@ -206,9 +221,16 @@ class WebGpuDevice final : public Device {
       }
     }
     std::vector<WGPUFeatureName> features;
-    for (WGPUFeatureName f : {WGPUFeatureName_TextureCompressionBC, WGPUFeatureName_TextureCompressionETC2})
+    for (WGPUFeatureName f : {WGPUFeatureName_TextureCompressionBC, WGPUFeatureName_TextureCompressionETC2,
+                              WGPUFeatureName_TimestampQuery})
       if (p_.AdapterHasFeature(adapter_, f)) features.push_back(f);
+    // Timestamps to the nanosecond, for -bench (Dawn rounds them by default).
+    static const char *const no_quantization[] = {"timestamp_quantization"};
+    WGPUDawnTogglesDescriptor toggles          = WGPU_DAWN_TOGGLES_DESCRIPTOR_INIT;
+    toggles.disabledToggleCount                = 1;
+    toggles.disabledToggles                    = no_quantization;
     WGPUDeviceDescriptor dd                 = WGPU_DEVICE_DESCRIPTOR_INIT;
+    dd.nextInChain                          = &toggles.chain;
     dd.label                                = sv("open_htj2k_gputex");
     dd.requiredFeatureCount                 = features.size();
     dd.requiredFeatures                     = features.data();
@@ -275,7 +297,7 @@ class WebGpuDevice final : public Device {
     Buf &b = bufs_.at(id);
     if (b.buf == nullptr) return;
     // A buffer that recorded work uses stays alive until that work is submitted.
-    if (encoder_ != nullptr || inflight_) {
+    if (encoder_ != nullptr || upload_ != nullptr || inflight_) {
       retired_.push_back(b.buf);
     } else {
       p_.BufferDestroy(b.buf);
@@ -285,19 +307,41 @@ class WebGpuDevice final : public Device {
   }
   void write_buffer(BufferId id, size_t offset, const void *src, size_t bytes) override {
     Buf &b = bufs_.at(id);
-    if (offset + bytes > b.size) throw std::runtime_error("write_buffer out of range");
-    if (offset % 4 != 0) throw std::runtime_error("WebGPU: write_buffer offset must be a multiple of 4");
+    check_write(b, offset, bytes, "write_buffer");
+    const uint8_t *s = static_cast<const uint8_t *>(src);
+    stage_write(b, offset, bytes, [s](uint8_t *out, size_t at, size_t n) { std::memcpy(out, s + at, n); });
+  }
+  void write_rows(BufferId id, size_t offset, const void *src, size_t row_bytes, size_t src_stride,
+                  size_t rows) override {
+    Buf &b = bufs_.at(id);
+    check_write(b, offset, row_bytes * rows, "write_rows");
+    if (row_bytes == 0) return;
+    const uint8_t *s = static_cast<const uint8_t *>(src);
+    // Bytes [at, at + n) of the packed rows.
+    stage_write(b, offset, row_bytes * rows, [=](uint8_t *out, size_t at, size_t n) {
+      size_t y = at / row_bytes, x = at % row_bytes;
+      while (n != 0) {
+        const size_t k = std::min(n, row_bytes - x);
+        std::memcpy(out, s + y * src_stride + x, k);
+        out += k;
+        n -= k;
+        ++y;
+        x = 0;
+      }
+    });
+  }
+  // Upload buffers are written by the host only: new rows need nothing else.
+  void write_new_rows(BufferId id, size_t offset, const void *src, size_t row_bytes, size_t src_stride,
+                      size_t rows) override {
+    write_rows(id, offset, src, row_bytes, src_stride, rows);
+  }
+  void zero_buffer(BufferId id, size_t offset, size_t bytes) override {
+    Buf &b = bufs_.at(id);
+    check_write(b, offset, bytes, "zero_buffer");
+    if (bytes % 4 != 0) throw std::runtime_error("WebGPU: zero_buffer size must be a multiple of 4");
     if (bytes == 0) return;
-    // WebGPU writes multiples of 4 bytes: the aligned part goes straight from src, the last
-    // 1-3 bytes are padded with zeros (no copy of the whole buffer).
-    const size_t head = bytes & ~size_t{3}, tail = bytes - head;
-    if (head != 0) p_.QueueWriteBuffer(queue_, b.buf, offset, src, head);
-    if (tail != 0) {
-      if (offset + head + 4 > b.size) throw std::runtime_error("write_buffer out of range");
-      uint8_t pad[4] = {0, 0, 0, 0};
-      std::memcpy(pad, static_cast<const uint8_t *>(src) + head, tail);
-      p_.QueueWriteBuffer(queue_, b.buf, offset + head, pad, 4);
-    }
+    begin_upload();
+    p_.CommandEncoderClearBuffer(upload_, b.buf, offset, bytes);
   }
   void read_buffer(BufferId id, size_t offset, void *dst, size_t bytes) override {
     Buf &b = bufs_.at(id);
@@ -316,6 +360,7 @@ class WebGpuDevice final : public Device {
       staging_               = p_.DeviceCreateBuffer(device_, &d);
       staging_size_          = n;
     }
+    submit_uploads();  // the writes recorded so far come first
     WGPUCommandEncoder enc = p_.DeviceCreateCommandEncoder(device_, nullptr);
     p_.CommandEncoderCopyBufferToBuffer(enc, b.buf, o0, staging_, 0, n);
     WGPUCommandBuffer cb = p_.CommandEncoderFinish(enc, nullptr);
@@ -414,6 +459,8 @@ class WebGpuDevice final : public Device {
     bgd.entryCount              = e.size();
     bgd.entries                 = e.data();
     WGPUBindGroup bg            = p_.DeviceCreateBindGroup(device_, &bgd);
+    begin_encoder();
+    time_segment();
     begin_pass();
     p_.ComputePassEncoderSetPipeline(pass_, p.pipe);
     p_.ComputePassEncoderSetBindGroup(pass_, 0, bg, 0, nullptr);
@@ -421,9 +468,15 @@ class WebGpuDevice final : public Device {
     p_.BindGroupRelease(bg);
   }
 
-  // queue.writeBuffer and submits are ordered on the queue: a flush needs no more.
+  // The upload command buffer, then the batch's: submits are ordered on the queue.
   void flush() override {
+    if (upload_ != nullptr) {
+      submit_uploads();
+      inflight_ = true;
+    }
     if (encoder_ == nullptr) return;
+    end_segment();
+    resolve_queries(encoder_);
     end_pass();
     WGPUCommandBuffer cb = p_.CommandEncoderFinish(encoder_, nullptr);
     p_.CommandEncoderRelease(encoder_);
@@ -445,7 +498,35 @@ class WebGpuDevice final : public Device {
       p_.BufferRelease(b);
     }
     retired_.clear();
+    p_.InstanceProcessEvents(instance_);  // upload buffers mapped again
+    if (timing_) collect_times();
     raise_errors("submit");
+  }
+
+  bool enable_timing() override {
+    if (timing_) return true;
+    if (!p_.DeviceHasFeature(device_, WGPUFeatureName_TimestampQuery)) return false;
+    WGPUQuerySetDescriptor qd = WGPU_QUERY_SET_DESCRIPTOR_INIT;
+    qd.type                   = WGPUQueryType_Timestamp;
+    qd.count                  = kQueries;
+    queries_                  = p_.DeviceCreateQuerySet(device_, &qd);
+    WGPUBufferDescriptor d    = WGPU_BUFFER_DESCRIPTOR_INIT;
+    d.size                    = size_t{kQueries} * 8;
+    d.usage                   = WGPUBufferUsage_QueryResolve | WGPUBufferUsage_CopySrc;
+    resolved_                 = p_.DeviceCreateBuffer(device_, &d);
+    d.usage                   = WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst;
+    times_                    = p_.DeviceCreateBuffer(device_, &d);
+    raise_errors("enable_timing");
+    timing_ = queries_ != nullptr && resolved_ != nullptr && times_ != nullptr;
+    reset_timing();
+    return timing_;
+  }
+  void set_stage(uint32_t stage) override { stage_ = stage < GPU_NUM_STAGES ? stage : 0; }
+  void reset_timing() override { stage_ns_.assign(GPU_NUM_STAGES, 0.0); }
+  std::vector<double> stage_ms() const override {
+    std::vector<double> v(stage_ns_.size());
+    for (size_t i = 0; i < v.size(); ++i) v[i] = stage_ns_[i] * 1e-6;
+    return v;
   }
 
   bool supports(BlockFormat f) const override {
@@ -482,6 +563,7 @@ class WebGpuDevice final : public Device {
     const uint32_t bh  = (std::max(1u, t.height >> mip) + 3) / 4;
     const uint32_t row = bw * 8;
     begin_encoder();
+    time_segment();
     end_pass();
     WGPUTexelCopyBufferInfo s  = {};
     s.buffer                   = bufs_.at(src).buf;
@@ -528,6 +610,189 @@ class WebGpuDevice final : public Device {
     return static_cast<uint32_t>(v.size() - 1);
   }
 
+  // --- uploads ---------------------------------------------------------------------------
+  static constexpr size_t kChunk = size_t{8} << 20;
+  struct Chunk {
+    WGPUBuffer buf = nullptr;
+    size_t size = 0, used = 0;
+    uint8_t *ptr = nullptr;  // mapped for writing, else null
+    bool ready   = false;    // mapped again after its copies (mapAsync done)
+    bool failed  = false;
+  };
+  void check_write(const Buf &b, size_t offset, size_t bytes, const char *what) const {
+    if (b.buf == nullptr || offset > b.size || bytes > b.size - offset)
+      throw std::runtime_error(std::string(what) + " out of range");
+    if (offset % 4 != 0) throw std::runtime_error(std::string("WebGPU: ") + what + " offset must be a multiple of 4");
+  }
+  void begin_upload() {
+    if (upload_ != nullptr) return;
+    upload_ = p_.DeviceCreateCommandEncoder(device_, nullptr);
+    up_q0_  = timestamp(upload_);
+  }
+  // A mapped upload buffer with free space: the one being filled, else one mapped again,
+  // else a new one.
+  Chunk &upload_space() {
+    if (cur_ != nullptr && cur_->used < cur_->size) return *cur_;
+    p_.InstanceProcessEvents(instance_);
+    Chunk *c = nullptr;
+    for (std::unique_ptr<Chunk> &k : chunks_)
+      if (k->ready) {
+        c        = k.get();
+        c->ready = false;
+        c->used  = 0;
+        c->ptr   = static_cast<uint8_t *>(p_.BufferGetMappedRange(c->buf, 0, c->size));
+        break;
+      }
+    if (c == nullptr) {
+      chunks_.emplace_back(new Chunk());
+      c                      = chunks_.back().get();
+      c->size                = kChunk;
+      WGPUBufferDescriptor d = WGPU_BUFFER_DESCRIPTOR_INIT;
+      d.size                 = c->size;
+      d.usage                = WGPUBufferUsage_MapWrite | WGPUBufferUsage_CopySrc;
+      d.mappedAtCreation     = 1;
+      c->buf                 = p_.DeviceCreateBuffer(device_, &d);
+      if (c->buf != nullptr) c->ptr = static_cast<uint8_t *>(p_.BufferGetMappedRange(c->buf, 0, c->size));
+    }
+    if (c->ptr == nullptr) throw std::runtime_error("WebGPU: no mapped upload buffer");
+    filled_.push_back(c);
+    cur_ = c;
+    return *c;
+  }
+  // bytes bytes at offset of b, produced by fill(out, at, n) (bytes [at, at + n) of the
+  // data), through the upload buffers; the last 1-3 bytes of a size not a multiple of 4 are
+  // padded with zeros (WebGPU copies multiples of 4 bytes; buffer sizes are such).
+  template <typename Fill>
+  void stage_write(Buf &b, size_t offset, size_t bytes, Fill fill) {
+    if (bytes == 0) return;
+    const size_t padded = (bytes + 3) & ~size_t{3};
+    if (offset + padded > b.size) throw std::runtime_error("write out of range");
+    begin_upload();
+    for (size_t done = 0; done < padded;) {
+      Chunk &c       = upload_space();
+      const size_t n = std::min(c.size - c.used, padded - done);
+      const size_t r = done < bytes ? std::min(n, bytes - done) : 0;
+      fill(c.ptr + c.used, done, r);
+      if (r < n) std::memset(c.ptr + c.used + r, 0, n - r);
+      p_.CommandEncoderCopyBufferToBuffer(upload_, c.buf, c.used, b.buf, offset + done, n);
+      c.used += n;
+      done += n;
+    }
+  }
+  // Submits the recorded writes; their upload buffers are mapped again once the GPU is done
+  // with them.
+  void submit_uploads() {
+    if (upload_ == nullptr) return;
+    if (up_q0_ != kNoQuery) {
+      const uint32_t q1 = timestamp(upload_);
+      if (q1 != kNoQuery) spans_.push_back(Span{up_q0_, q1, GPU_STAGE_UPLOAD});
+    }
+    WGPUCommandBuffer cb = p_.CommandEncoderFinish(upload_, nullptr);
+    p_.CommandEncoderRelease(upload_);
+    upload_ = nullptr;
+    for (Chunk *c : filled_) {
+      p_.BufferUnmap(c->buf);
+      c->ptr = nullptr;
+    }
+    p_.QueueSubmit(queue_, 1, &cb);
+    p_.CommandBufferRelease(cb);
+    for (Chunk *c : filled_) {
+      WGPUBufferMapCallbackInfo m = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
+      m.mode                      = WGPUCallbackMode_AllowProcessEvents;
+      m.callback                  = [](WGPUMapAsyncStatus status, WGPUStringView, void *u1, void *) {
+        Chunk *k = static_cast<Chunk *>(u1);
+        if (status == WGPUMapAsyncStatus_Success)
+          k->ready = true;
+        else
+          k->failed = true;
+      };
+      m.userdata1 = c;
+      p_.BufferMapAsync(c->buf, WGPUMapMode_Write, 0, c->size, m);
+    }
+    filled_.clear();
+    cur_ = nullptr;
+  }
+
+  // --- timing ------------------------------------------------------------------------------
+  static constexpr uint32_t kQueries = 4096, kNoQuery = UINT32_MAX;
+  struct Span {
+    uint32_t q0, q1, stage;  // GPU time between two timestamps, and its stage
+  };
+  // A timestamp in enc after the commands recorded before (an empty pass writing one at its
+  // end), or kNoQuery.
+  uint32_t timestamp(WGPUCommandEncoder enc) {
+    if (!timing_ || used_q_ >= kQueries) return kNoQuery;
+    const uint32_t q             = used_q_++;
+    WGPUPassTimestampWrites tw   = WGPU_PASS_TIMESTAMP_WRITES_INIT;
+    tw.querySet                  = queries_;
+    tw.endOfPassWriteIndex       = q;
+    WGPUComputePassDescriptor pd = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
+    pd.timestampWrites           = &tw;
+    WGPUComputePassEncoder pass  = p_.CommandEncoderBeginComputePass(enc, &pd);
+    p_.ComputePassEncoderEnd(pass);
+    p_.ComputePassEncoderRelease(pass);
+    return q;
+  }
+  // Before work of the current stage in the batch: a timestamp where the batch starts or its
+  // stage changes.
+  void time_segment() {
+    if (!timing_) return;
+    if (seg_q_ != kNoQuery && seg_stage_ == stage_) return;
+    end_pass();
+    const uint32_t q = timestamp(encoder_);
+    if (seg_q_ != kNoQuery && q != kNoQuery) spans_.push_back(Span{seg_q_, q, seg_stage_});
+    seg_q_     = q;
+    seg_stage_ = stage_;
+  }
+  void end_segment() {
+    if (seg_q_ == kNoQuery) return;
+    end_pass();
+    const uint32_t q = timestamp(encoder_);
+    if (q != kNoQuery) spans_.push_back(Span{seg_q_, q, seg_stage_});
+    seg_q_ = kNoQuery;
+  }
+  // Resolves the timestamps written since the last resolve into the mappable buffer (from a
+  // multiple of 32: resolve offsets are multiples of 256 bytes).
+  void resolve_queries(WGPUCommandEncoder enc) {
+    if (!timing_ || used_q_ <= resolved_q_) return;
+    const uint64_t at = uint64_t{resolved_q_} * 8, n = uint64_t{used_q_ - resolved_q_} * 8;
+    p_.CommandEncoderResolveQuerySet(enc, queries_, resolved_q_, used_q_ - resolved_q_, resolved_, at);
+    p_.CommandEncoderCopyBufferToBuffer(enc, resolved_, at, times_, at, n);
+    used_q_     = std::min<uint32_t>(uint32_t{kQueries}, (used_q_ + 31) & ~31u);
+    resolved_q_ = used_q_;
+  }
+  // After a wait: the spans' times added to their stages.
+  void collect_times() {
+    if (used_q_ == 0) return;
+    if (used_q_ > resolved_q_) {
+      WGPUCommandEncoder enc = p_.DeviceCreateCommandEncoder(device_, nullptr);
+      resolve_queries(enc);
+      WGPUCommandBuffer cb = p_.CommandEncoderFinish(enc, nullptr);
+      p_.QueueSubmit(queue_, 1, &cb);
+      p_.CommandBufferRelease(cb);
+      p_.CommandEncoderRelease(enc);
+    }
+    const size_t n = size_t{used_q_} * 8;
+    struct M {
+      bool ok = false;
+    } m;
+    WGPUBufferMapCallbackInfo mcb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
+    mcb.mode                      = WGPUCallbackMode_WaitAnyOnly;
+    mcb.callback                  = [](WGPUMapAsyncStatus status, WGPUStringView, void *u1, void *) {
+      static_cast<M *>(u1)->ok = status == WGPUMapAsyncStatus_Success;
+    };
+    mcb.userdata1 = &m;
+    wait(p_.BufferMapAsync(times_, WGPUMapMode_Read, 0, n, mcb), "mapAsync (timestamps)");
+    if (m.ok) {
+      const uint64_t *t = static_cast<const uint64_t *>(p_.BufferGetConstMappedRange(times_, 0, n));
+      for (const Span &s : spans_)
+        if (t[s.q1] > t[s.q0]) stage_ns_[s.stage] += static_cast<double>(t[s.q1] - t[s.q0]);
+      p_.BufferUnmap(times_);
+    }
+    spans_.clear();
+    used_q_ = resolved_q_ = 0;
+  }
+
   void wait(WGPUFuture f, const char *what) {
     WGPUFutureWaitInfo w{f, 0};
     const WGPUWaitStatus st = p_.InstanceWaitAny(instance_, 1, &w, UINT64_MAX);
@@ -563,6 +828,12 @@ class WebGpuDevice final : public Device {
         p_.ComputePassEncoderRelease(pass_);
       }
       if (encoder_ != nullptr) p_.CommandEncoderRelease(encoder_);
+      if (upload_ != nullptr) p_.CommandEncoderRelease(upload_);
+      for (std::unique_ptr<Chunk> &c : chunks_)
+        if (c->buf != nullptr) p_.BufferRelease(c->buf);
+      if (queries_ != nullptr) p_.QuerySetRelease(queries_);
+      if (resolved_ != nullptr) p_.BufferRelease(resolved_);
+      if (times_ != nullptr) p_.BufferRelease(times_);
       for (WGPUBuffer b : retired_) p_.BufferRelease(b);
       for (Buf &b : bufs_)
         if (b.buf != nullptr) p_.BufferRelease(b.buf);
@@ -600,6 +871,19 @@ class WebGpuDevice final : public Device {
   std::vector<Tex> texs_;
   std::vector<WGPUBuffer> retired_;
   bool inflight_ = false;  // flush() started work not waited for yet
+  // uploads
+  WGPUCommandEncoder upload_ = nullptr;  // writes recorded since the last submit
+  std::vector<std::unique_ptr<Chunk>> chunks_;
+  std::vector<Chunk *> filled_;  // the upload buffers upload_ copies from
+  Chunk *cur_ = nullptr;         // the one being filled
+  // timing
+  bool timing_          = false;
+  WGPUQuerySet queries_ = nullptr;
+  WGPUBuffer resolved_ = nullptr, times_ = nullptr;
+  uint32_t used_q_ = 0, resolved_q_ = 0;
+  uint32_t stage_ = 0, seg_stage_ = 0, seg_q_ = kNoQuery, up_q0_ = kNoQuery;
+  std::vector<Span> spans_;
+  std::vector<double> stage_ns_;
 };
 
 }  // namespace

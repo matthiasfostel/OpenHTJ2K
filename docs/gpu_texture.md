@@ -274,9 +274,18 @@ differs from Slang's SPIR-V. Texture PSNR is the same.
 
 The WebGPU mapping, as `wgpu_device.cpp` implements it:
 
-- `write_buffer` is `queue.writeBuffer`. Like the Vulkan backend's mapped memory, a write
-  lands before the next submit's commands, so callers write a buffer region once per batch
-  (parameter slots).
+- `write_buffer` and `write_rows` put the bytes straight into upload buffers mapped for
+  writing (a pool of 8 MB buffers, mapped again with `mapAsync` once the GPU has copied
+  from them) and record copies into an upload command buffer, submitted before the batch.
+  Like the Vulkan backend's staging, a write lands before the next batch's commands, so
+  callers write a buffer region once per batch (parameter slots). This replaced
+  `queue.writeBuffer`, which copied every write once more into Dawn's own staging memory:
+  on the RX 7800 XT, writing the 24 MB of a 2048² image took 5.6 ms that way against
+  1.6 ms through Vulkan. `zero_buffer` is a clear in the upload command buffer.
+- GPU time by stage (`-bench`), where the adapter has timestamp queries: a timestamp (an
+  empty compute pass writing one at its end) where a batch starts, where its stage changes
+  and where it ends, and around each upload command buffer. Dawn's timestamp quantization
+  is turned off for this.
 - All dispatches of a batch go into one compute pass. WebGPU synchronizes dispatches that
   share buffers by itself.
 - `read_buffer` copies into a mappable staging buffer, submits that copy on its own, then
