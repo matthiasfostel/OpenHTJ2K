@@ -752,10 +752,10 @@ void bc3_alpha_encode(const uint8_t a[16], uint8_t out[8]) {
   } else {
     // 8 values: endpoints around the block's range, then least squares.
     Bc3Best b8;
-    for (int d0 = -2; d0 <= 2; ++d0)
-      for (int d1 = -2; d1 <= 2; ++d1)
+    for (int d0 = -1; d0 <= 1; ++d0)
+      for (int d1 = -1; d1 <= 1; ++d1)
         if (mx + d0 > mn + d1) bc3_try(a, mx + d0, mn + d1, b8);
-    for (int it = 0, prev = -1; it < 4 && b8.sse > 0 && b8.sse != prev; ++it) {
+    for (int it = 0, prev = -1; it < 1 && b8.sse > 0 && b8.sse != prev; ++it) {
       prev = b8.sse;
       bc3_refine(a, true, b8);
     }
@@ -764,10 +764,10 @@ void bc3_alpha_encode(const uint8_t a[16], uint8_t out[8]) {
     if (ext && b.sse > 0) {
       Bc3Best b6 = b;
       if (mn6 > mx6) mn6 = mx6 = 0;  // only 0s and 255s
-      for (int d0 = -2; d0 <= 2; ++d0)
-        for (int d1 = -2; d1 <= 2; ++d1)
+      for (int d0 = -1; d0 <= 1; ++d0)
+        for (int d1 = -1; d1 <= 1; ++d1)
           if (mn6 + d0 <= mx6 + d1) bc3_try(a, mn6 + d0, mx6 + d1, b6);
-      for (int it = 0, prev = -1; it < 4 && b6.sse > 0 && b6.a0 <= b6.a1 && b6.sse != prev; ++it) {
+      for (int it = 0, prev = -1; it < 1 && b6.sse > 0 && b6.a0 <= b6.a1 && b6.sse != prev; ++it) {
         prev = b6.sse;
         bc3_refine(a, false, b6);
       }
@@ -804,10 +804,10 @@ void eac_alpha_encode(const uint8_t a[16], uint8_t out[8]) {
     for (int t = 0; t < 16 && best > 0; ++t) {
       const int lo = kEacTable[t][3], hi = kEacTable[t][7];  // the extreme modifiers
       const int m_fit = (mx - mn) / (hi - lo);
-      for (int m = std::max(1, m_fit - 1); m <= std::min(15, m_fit + 2); ++m) {
+      for (int m = std::max(1, m_fit); m <= std::min(15, m_fit + 1); ++m) {
         // The base that centres the table's span on the block's range, and around it.
         const int b = (2 * (mx + mn) - (hi + lo) * m * 2 + 2) / 4;
-        for (int db = -2; db <= 2; ++db) {
+        for (int db = -1; db <= 1; ++db) {
           const int base = b + db;
           if (base < 0 || base > 255) continue;
           eac_values(base, m, t, v);

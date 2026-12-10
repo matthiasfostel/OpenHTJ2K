@@ -110,24 +110,31 @@ wavelet hints, which guide the colour encoder. The coarse mips' images are RGBA.
 The alpha block encoders (`bc3_alpha_encode`, `eac_alpha_encode`; `shaders/alpha.slang`
 step for step) work on 8-bit alpha (rounded half up) with integer arithmetic only, so that
 the same alpha gives the same block on the CPU and the GPU:
-- BC3: the 8-value mode on endpoints around the block's range (±2), then least squares
-  (exact integer rounding, up to 4 rounds); where the block has a 0 or a 255, also the
+- BC3: the 8-value mode on endpoints around the block's range (±1), then one round of
+  least squares (exact integer rounding); where the block has a 0 or a 255, also the
   6-value mode (exact 0 and 255) around the other pixels' range.
-- EAC: every table, with the multipliers around the one that spans the block's range
-  (−1 … +2) and bases around the centred one (±2), stopping a candidate once it is worse.
+- EAC: every table, with the multiplier that spans the block's range and the next one, and
+  bases around the centred one (±1), stopping a candidate once it is worse.
 Constant blocks and hard 0 / 255 edges come out exact; smooth ramps within a few per cent
 of the brute-force optimum; edges next to ramps leave some error (a local optimum the
 search does not leave), which on real alpha planes was negligible:
 
 | RGBA kodim23 + synthetic alpha, 768×512, HT Q90 | BC3 | ETC2 RGBA8 |
 |---|---|---|
-| mip 0 alpha, CPU pipeline / full decode + reference encoder | 61.44 / 61.44 dB | 60.84 / 60.84 dB |
-| mip 0 alpha, GPU pipeline | 60.89 dB | 60.36 dB |
-| mips 1–4 alpha (CPU = reference) | 53.6 / 48.3 / 43.0 / 38.4 | 53.6 / 48.4 / 44.0 / 37.6 |
+| mip 0 alpha, CPU pipeline / full decode + reference encoder | 61.29 / 61.29 dB | 60.74 / 60.74 dB |
+| mip 0 alpha, GPU pipeline | 60.74 dB | 60.28 dB |
+| mips 1–4 alpha (CPU = reference) | 53.5 / 47.6 / 42.9 / 38.0 | 52.3 / 48.0 / 43.8 / 37.4 |
 
 The GPU's alpha passes through fp16 between its two fused kernels: values near a half step
 can round the other way (lossy alpha only: lossless alpha planes give identical blocks on
-the CPU and the GPU, all 32,770). CPU cost per block: BC3 2.5 µs, EAC 7.8 µs.
+the CPU and the GPU, all 32,770). CPU cost per block: BC3 1.2 µs, EAC 3.0 µs.
+
+The searches were narrowed after measuring on an RX 7800 XT (2048² mosaic with a synthetic
+alpha plane, BC3 vs BC1 and ETC2 RGBA8 vs ETC2): wider ones (endpoints ±2 and 4
+least-squares rounds; 4 multipliers × 5 bases) added 1.2 ms (BC3) and 3.4 ms (EAC) of GPU
+time to mips 0 and 1 for 0.1–0.3 dB of alpha at mip 0 (up to 1.25 dB at mips 1 and 2, where
+blocks hold more edges; alpha stays far above the colour's PSNR either way). On the CPU the
+narrow searches are 3.5 (BC3) and 2.1 (EAC) times faster on lossy-looking alpha.
 
 Tests: `gputex_{bc3,etc2a}_*` (CPU, alpha at least 45 dB against the library's decode),
 `gputex_{gpu,wgpu}_fused_{bc3,etc2a}_*` (GPU against CPU, HT blocks decoded on either: alpha

@@ -62,9 +62,10 @@ bool etc2_decode(const uint8_t in[8], uint8_t rgb[48]);
 
 // Alpha blocks (8 bytes) from 8-bit alpha, pixel (x, y) at 4 * y + x.  One encoder each,
 // on integers only (the GPU kernels run the same arithmetic): BC3 tries the 8-value mode
-// on the block's range and nearby endpoints, and the 6-value mode (with exact 0 and 255)
-// where the block has 0 or 255; EAC tries every table with the two multipliers and three
-// base values that span the block's range.  The lowest sum of squared errors wins (the
+// on endpoints within 1 of the block's range plus one least-squares round, and the 6-value
+// mode (with exact 0 and 255) where the block has 0 or 255; EAC tries every table with the
+// two multipliers and three base values around those that span the block's range.  (Wider
+// searches gained 0.2-0.3 dB of alpha for 2-3.5 times the time.)  The lowest sum of squared errors wins (the
 // first on ties).
 void bc3_alpha_encode(const uint8_t a[16], uint8_t out[8]);
 void bc3_alpha_decode(const uint8_t in[8], uint8_t a[16]);

@@ -4,11 +4,11 @@
 // Alpha block encoders: the GPU counterparts of bc3_alpha_encode() and eac_alpha_encode()
 // in block_codecs.cpp, step for step and on integers only, so that the same 8-bit alpha
 // gives the same block.
-//   BC3: the 8-value mode on endpoints around the block's range, then least squares (up to
-//        4 rounds); where the block has a 0 or a 255, also the 6-value mode (with exact 0
-//        and 255) around the range of the other pixels.
-//   EAC (ETC2 RGBA8): every table, with the multipliers and base values that span the
-//        block's range.
+//   BC3: the 8-value mode on endpoints around the block's range (+-1), then one round of
+//        least squares; where the block has a 0 or a 255, also the 6-value mode (with
+//        exact 0 and 255) around the range of the other pixels.
+//   EAC (ETC2 RGBA8): every table, with the two multipliers and three base values around
+//        those that span the block's range.
 // The lowest sum of squared errors wins (the first on ties).  A block is returned as two
 // 32-bit words in file byte order (little-endian words of the block's bytes).
 
@@ -146,11 +146,11 @@ public uint2 bc3_alpha_encode(uint a[16]) {
     b.sse = 0;
   } else {
     Bc3Best b8 = b;
-    for (int d0 = -2; d0 <= 2; ++d0)
-      for (int d1 = -2; d1 <= 2; ++d1)
+    for (int d0 = -1; d0 <= 1; ++d0)
+      for (int d1 = -1; d1 <= 1; ++d1)
         if (mx + d0 > mn + d1) bc3_try(a, mx + d0, mn + d1, b8);
     int prev = -1;
-    for (int it = 0; it < 4 && b8.sse > 0 && b8.sse != prev; ++it) {
+    for (int it = 0; it < 1 && b8.sse > 0 && b8.sse != prev; ++it) {
       prev = b8.sse;
       bc3_refine(a, true, b8);
     }
@@ -161,11 +161,11 @@ public uint2 bc3_alpha_encode(uint a[16]) {
         mn6 = 0;
         mx6 = 0;
       }
-      for (int d0 = -2; d0 <= 2; ++d0)
-        for (int d1 = -2; d1 <= 2; ++d1)
+      for (int d0 = -1; d0 <= 1; ++d0)
+        for (int d1 = -1; d1 <= 1; ++d1)
           if (mn6 + d0 <= mx6 + d1) bc3_try(a, mn6 + d0, mx6 + d1, b6);
       prev = -1;
-      for (int it = 0; it < 4 && b6.sse > 0 && b6.a0 <= b6.a1 && b6.sse != prev; ++it) {
+      for (int it = 0; it < 1 && b6.sse > 0 && b6.a0 <= b6.a1 && b6.sse != prev; ++it) {
         prev = b6.sse;
         bc3_refine(a, false, b6);
       }
@@ -204,9 +204,9 @@ public uint2 eac_alpha_encode(uint a[16]) {
     for (int t = 0; t < 16 && best > 0; ++t) {
       int lo = kEac[8 * t + 3], hi = kEac[8 * t + 7];
       int m_fit = (mx - mn) / (hi - lo);
-      for (int m = max(1, m_fit - 1); m <= min(15, m_fit + 2); ++m) {
+      for (int m = max(1, m_fit); m <= min(15, m_fit + 1); ++m) {
         int bc = (2 * (mx + mn) - (hi + lo) * m * 2 + 2) / 4;
-        for (int db = -2; db <= 2; ++db) {
+        for (int db = -1; db <= 1; ++db) {
           int base = bc + db;
           if (base < 0 || base > 255) continue;
           int v[8];
