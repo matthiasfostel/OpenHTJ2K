@@ -4,6 +4,8 @@
 // Node.js addon (Node-API 8) for the GPU texture pipeline: a JPEG 2000 / HTJ2K codestream
 // in memory -> BC1 or ETC2 blocks with mips, ready for a compressed-texture upload in
 // another API (WebGL, WebGPU, a game engine).  See node/index.d.ts for the JavaScript API.
+// Also decode(): the library's own decode to 8-bit pixels, for images used as data (a
+// height map, a sculpt map) rather than drawn.
 //
 // An Encoder owns one GPU device (Vulkan or WebGPU, when built in and present) and runs
 // encodes on the libuv thread pool.  Encodes on one device take turns (the device is not
@@ -17,12 +19,16 @@
 #include <exception>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
+#include <algorithm>
+#include <climits>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "../../../core/common/open_htj2k_version.hpp"
 #include "../texture_pipeline.hpp"
+#include "decoder.hpp"
 #if defined(GPUTEX_GPU)
   #include "../gpu/gpu_device.hpp"
   #include "../gpu/gpu_fused.hpp"
@@ -435,6 +441,154 @@ napi_value encoder_unused_buffer_bytes(napi_env env, napi_callback_info info) {
   return out;
 }
 
+// ---------------------------------------------------------------- decode()
+
+struct DecodeJob {
+  napi_async_work work   = nullptr;
+  napi_deferred deferred = nullptr;
+  std::vector<uint8_t> codestream;
+  uint8_t reduce   = 0;
+  uint32_t threads = 1;
+  uint32_t width = 0, height = 0, components = 0, depth = 0;
+  bool truncated = false;
+  std::vector<uint8_t> pixels;
+  double ms = 0;
+  std::string error;
+};
+
+// The library's decode, as 8-bit samples interleaved per pixel (component 0 first), each
+// component scaled to 0-255 from its bit depth (signed components shifted to unsigned
+// first). A subsampled component is sampled at the nearest of its positions, so the
+// output has component 0's size.
+void decode_execute(napi_env, void *data) {
+  DecodeJob *job = static_cast<DecodeJob *>(data);
+  const auto t0  = std::chrono::steady_clock::now();
+  std::vector<int32_t *> buf;
+  try {
+    open_htj2k::openhtj2k_decoder dec(job->codestream.data(), job->codestream.size(), job->reduce,
+                                      job->threads);
+    dec.parse();
+    const uint8_t levels = dec.get_minumum_DWT_levels();
+    if (job->reduce > levels)
+      throw std::runtime_error("reduce " + std::to_string(job->reduce) + " is more than the "
+                               + std::to_string(levels) + " decomposition levels");
+    std::vector<uint32_t> W, H;
+    std::vector<uint8_t> D;
+    std::vector<bool> S;
+    dec.invoke_line_based(buf, W, H, D, S);
+    job->truncated = dec.is_truncated();
+    const size_t nc = buf.size();
+    if (nc == 0 || W.empty() || W[0] == 0 || H[0] == 0) throw std::runtime_error("no image");
+    const uint32_t w = W[0], h = H[0];
+    job->width      = w;
+    job->height     = h;
+    job->components = static_cast<uint32_t>(nc);
+    job->depth      = D[0];
+    job->pixels.resize(static_cast<size_t>(w) * h * nc);
+    for (size_t c = 0; c < nc; ++c) {
+      const uint32_t wc = W[c], hc = H[c];
+      const int32_t offset = S[c] ? (1 << (D[c] - 1)) : 0;
+      const int32_t maxv   = D[c] >= 31 ? INT32_MAX : (1 << D[c]) - 1;
+      for (uint32_t y = 0; y < h; ++y) {
+        const uint32_t yc = std::min(hc - 1, static_cast<uint32_t>(static_cast<uint64_t>(y) * hc / h));
+        for (uint32_t x = 0; x < w; ++x) {
+          const uint32_t xc = std::min(wc - 1, static_cast<uint32_t>(static_cast<uint64_t>(x) * wc / w));
+          int64_t v = static_cast<int64_t>(buf[c][static_cast<size_t>(yc) * wc + xc]) + offset;
+          if (D[c] != 8) v = (v * 255 + maxv / 2) / maxv;
+          job->pixels[(static_cast<size_t>(y) * w + x) * nc + c] =
+              static_cast<uint8_t>(std::min<int64_t>(255, std::max<int64_t>(0, v)));
+        }
+      }
+    }
+  } catch (const std::exception &e) {
+    job->error = e.what();
+  } catch (...) {
+    job->error = "unknown error";
+  }
+  for (int32_t *p : buf) delete[] p;
+  job->ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  job->codestream.clear();
+  job->codestream.shrink_to_fit();
+}
+
+void decode_complete(napi_env env, napi_status status, void *data) {
+  std::unique_ptr<DecodeJob> job(static_cast<DecodeJob *>(data));
+  if (status == napi_cancelled && job->error.empty()) job->error = "cancelled";
+  if (!job->error.empty()) {
+    napi_value msg, err;
+    napi_create_string_utf8(env, job->error.c_str(), job->error.size(), &msg);
+    napi_create_error(env, nullptr, msg, &err);
+    napi_reject_deferred(env, job->deferred, err);
+  } else {
+    napi_value out, buf, b;
+    napi_create_object(env, &out);
+    set_num(env, out, "width", job->width);
+    set_num(env, out, "height", job->height);
+    set_num(env, out, "components", job->components);
+    set_num(env, out, "depth", job->depth);
+    napi_get_boolean(env, job->truncated, &b);
+    napi_set_named_property(env, out, "truncated", b);
+    set_num(env, out, "ms", job->ms);
+    void *copy = nullptr;
+    napi_create_buffer_copy(env, job->pixels.size(), job->pixels.data(), &copy, &buf);
+    napi_set_named_property(env, out, "data", buf);
+    napi_resolve_deferred(env, job->deferred, out);
+  }
+  napi_delete_async_work(env, job->work);
+}
+
+// decode(codestream, { reduce, threads }) -> Promise
+napi_value decode(napi_env env, napi_callback_info info) {
+  size_t argc = 2;
+  napi_value argv[2];
+  NAPI_OK(napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr));
+  napi_value promise;
+  auto job = std::make_unique<DecodeJob>();
+  NAPI_OK(napi_create_promise(env, &job->deferred, &promise));
+  auto reject = [&](const std::string &m) {
+    napi_value msg, err;
+    napi_create_string_utf8(env, m.c_str(), m.size(), &msg);
+    napi_create_type_error(env, nullptr, msg, &err);
+    napi_reject_deferred(env, job->deferred, err);
+    return promise;
+  };
+  bool is_typed = false, is_buf = false;
+  if (argc > 0) {
+    napi_is_typedarray(env, argv[0], &is_typed);
+    napi_is_buffer(env, argv[0], &is_buf);
+  }
+  if (!is_typed && !is_buf) return reject("codestream must be a Buffer or Uint8Array");
+  void *data   = nullptr;
+  size_t bytes = 0;
+  if (is_typed) {
+    napi_typedarray_type t;
+    size_t len, off;
+    napi_value ab;
+    napi_get_typedarray_info(env, argv[0], &t, &len, &data, &ab, &off);
+    if (t != napi_uint8_array) return reject("codestream must be a Buffer or Uint8Array");
+    bytes = len;
+  } else {
+    napi_get_buffer_info(env, argv[0], &data, &bytes);
+  }
+  job->codestream.assign(static_cast<uint8_t *>(data), static_cast<uint8_t *>(data) + bytes);
+  uint32_t reduce = 0, threads = 1;
+  std::string err;
+  if (argc > 1 && !get_uint(env, argv[1], "reduce", &reduce, err)) return reject(err);
+  if (argc > 1 && !get_uint(env, argv[1], "threads", &threads, err)) return reject(err);
+  if (reduce > 32) return reject("reduce must be 32 or less");
+  job->reduce  = static_cast<uint8_t>(reduce);
+  job->threads = threads;
+  napi_value name;
+  napi_create_string_utf8(env, "gputex.decode", NAPI_AUTO_LENGTH, &name);
+  NAPI_OK(napi_create_async_work(env, nullptr, name, decode_execute, decode_complete, job.get(), &job->work));
+  if (napi_queue_async_work(env, job->work) != napi_ok) {
+    napi_delete_async_work(env, job->work);
+    return reject("could not queue the decode");
+  }
+  job.release();
+  return promise;
+}
+
 // info() -> { version, backends }
 napi_value info(napi_env env, napi_callback_info) {
   napi_value out, ver, list;
@@ -480,6 +634,8 @@ napi_value init(napi_env env, napi_value exports) {
   napi_set_named_property(env, exports, "Encoder", cls);
   napi_create_function(env, "info", NAPI_AUTO_LENGTH, info, nullptr, &fn);
   napi_set_named_property(env, exports, "info", fn);
+  napi_create_function(env, "decode", NAPI_AUTO_LENGTH, decode, nullptr, &fn);
+  napi_set_named_property(env, exports, "decode", fn);
   return exports;
 }
 

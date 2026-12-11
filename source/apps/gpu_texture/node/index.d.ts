@@ -71,7 +71,7 @@ export class Encoder {
   /**
    * Encodes on the libuv thread pool. Encodes take turns on the GPU device; on the CPU
    * several run at once (UV_THREADPOOL_SIZE). Supported input: 1 or 3 components (a
-   * 4th, alpha, is ignored), not subsampled, at least 2 decomposition levels after
+   * 4th, alpha, is used by the alpha formats), not subsampled, at least 2 decomposition levels after
    * `reduce`, tiles starting on multiples of 8 pixels.
    */
   encode(codestream: Uint8Array, options?: EncodeOptions): Promise<EncodedTexture>;
@@ -88,3 +88,36 @@ export class Encoder {
 }
 
 export function info(): { version: string; backends: string[] };
+
+export interface DecodeOptions {
+  /** Resolution levels to drop (each halves the size), at most the codestream's decomposition levels. Default 0. */
+  reduce?: number;
+  /** Threads for the library's decode: 1 (default) on the libuv worker only, 0 one per hardware thread. */
+  threads?: number;
+}
+
+export interface DecodedImage {
+  width: number;
+  height: number;
+  /** Components per pixel, as in the codestream. */
+  components: number;
+  /** Bit depth of component 0 in the codestream (the output is always 8-bit). */
+  depth: number;
+  /** The codestream lacked data (cut short): what there was is decoded. */
+  truncated: boolean;
+  /**
+   * width x height pixels, top row first, `components` bytes each (component 0 first),
+   * scaled to 0-255 from each component's bit depth; signed components are shifted to
+   * unsigned. Subsampled components are sampled at the nearest position.
+   */
+  data: Buffer;
+  /** Time on the worker thread. */
+  ms: number;
+}
+
+/**
+ * The library's own decode to 8-bit pixels on the libuv thread pool, for images used as
+ * data (height maps, sculpt maps) rather than as textures. Any component count, Part 1 or
+ * HTJ2K; lossless codestreams decode exactly.
+ */
+export function decode(codestream: Uint8Array, options?: DecodeOptions): Promise<DecodedImage>;

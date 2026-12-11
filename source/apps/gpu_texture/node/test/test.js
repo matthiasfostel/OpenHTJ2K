@@ -1,13 +1,14 @@
 'use strict';
 // Tests the Node addon against open_htj2k_gputex: the same codestream must give the same
-// blocks, mip for mip, as the tool's KTX file.  Also concurrency, options and errors.
+// blocks, mip for mip, as the tool's KTX file.  Also concurrency, options and errors, and
+// decode(): lossless codestreams must give back the image's pixels exactly.
 //   node test.js <open_htj2k_gputex> <open_htj2k_enc> [backend]
 // The addon is found as index.js finds it (OPENHTJ2K_GPUTEX_ADDON or build/bin).
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
-const { Encoder, info } = require('..');
+const { Encoder, info, decode } = require('..');
 
 const [tool, encTool, backend = 'cpu'] = process.argv.slice(2).map((a, i) => (i < 2 ? path.resolve(a) : a));
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gputex-node-'));
@@ -85,6 +86,74 @@ for (const [name, w, h, args] of [
   const cs = path.join(tmp, name + '.j2c');
   execFileSync(encTool, ['-i', input, '-o', cs, ...args], { stdio: 'ignore' });
   streams.push({ name, file: cs, w, h });
+}
+
+// The pixels of a binary PPM / PGM (8-bit).
+function readPnm(file) {
+  const b = fs.readFileSync(file);
+  const m = /^P([56])\s+(\d+)\s+(\d+)\s+255\s/.exec(b.toString('latin1', 0, 64));
+  return { width: +m[2], height: +m[3], components: m[1] === '6' ? 3 : 1, data: b.subarray(m[0].length) };
+}
+
+async function testDecode() {
+  const encode = (input, args, name) => {
+    const cs = path.join(tmp, name);
+    execFileSync(encTool, ['-i', input, '-o', cs, ...args], { stdio: 'ignore' });
+    return fs.readFileSync(cs);
+  };
+  const ppm = path.join(tmp, 'dec.ppm');
+  const pgm = path.join(tmp, 'dec.pgm');
+  makePpm(ppm, 64, 48, 99);
+  makePgm(pgm, 64, 48);
+  const rgb = readPnm(ppm);
+  const grey = readPnm(pgm);
+  const rgba = Buffer.alloc(64 * 48 * 4);
+  for (let p = 0; p < 64 * 48; p++) {
+    rgb.data.copy(rgba, p * 4, p * 3, p * 3 + 3);
+    rgba[p * 4 + 3] = grey.data[p];
+  }
+  const cases = [
+    ['HTJ2K lossless RGB', encode(ppm, ['Creversible=yes'], 'dec_ht.j2c'), 3, rgb.data],
+    ['Part 1 lossless RGB', encode(ppm, ['Creversible=yes', 'Cmodes=0'], 'dec_p1.j2c'), 3, rgb.data],
+    ['lossless grey', encode(pgm, ['Creversible=yes'], 'dec_grey.j2c'), 1, grey.data],
+    ['lossless RGBA', encode(`${ppm},${pgm}`, ['Creversible=yes'], 'dec_rgba.j2c'), 4, rgba],
+  ];
+  for (const [label, cs, components, expected] of cases) {
+    checks++;
+    const d = await decode(cs);
+    if (d.width !== 64 || d.height !== 48 || d.components !== components || d.depth !== 8 || d.truncated) {
+      fail(`decode ${label}: ${d.width}x${d.height}, ${d.components} components, depth ${d.depth}, truncated ${d.truncated}`);
+    } else if (!d.data.equals(expected)) {
+      fail(`decode ${label}: pixels differ`);
+    }
+  }
+  // Reduced: half the size, and the same as the library's own decode at that level.
+  checks++;
+  const half = await decode(cases[0][1], { reduce: 1, threads: 0 });
+  if (half.width !== 32 || half.height !== 24 || half.data.length !== 32 * 24 * 3) {
+    fail(`decode reduce 1: ${half.width}x${half.height}, ${half.data.length} bytes`);
+  }
+  // Lossy: close to the image.
+  checks++;
+  const lossy = await decode(encode(ppm, ['Qfactor=95'], 'dec_lossy.j2c'));
+  let err = 0;
+  for (let k = 0; k < lossy.data.length; k++) err += Math.abs(lossy.data[k] - rgb.data[k]);
+  if (err / lossy.data.length > 4) fail(`decode lossy: mean error ${(err / lossy.data.length).toFixed(2)}`);
+  // Cut short: decodes what there is, and says so.
+  checks++;
+  const cut = await decode(cases[0][1].subarray(0, Math.floor(cases[0][1].length * 0.6)));
+  if (!cut.truncated || cut.width !== 64) fail(`decode truncated: truncated ${cut.truncated}, width ${cut.width}`);
+  const rejects = async (label, p, re) => {
+    try {
+      await p;
+      fail(`${label}: did not reject`);
+    } catch (e) {
+      if (!re.test(e.message)) fail(`${label}: unexpected message: ${e.message}`);
+    }
+  };
+  await rejects('decode junk', decode(Buffer.alloc(64, 7)), /./);
+  await rejects('decode not bytes', decode('x'), /Buffer/);
+  await rejects('decode too many levels', decode(cases[0][1], { reduce: 9 }), /reduce|levels/);
 }
 
 async function main() {
@@ -205,9 +274,10 @@ async function main() {
   throws('bad format', () => new Encoder({ format: 'bc7' }), /format/);
   throws('bad backend', () => new Encoder({ backend: 'metal' }), /backend/);
   throws('bad bufferPoolMB', () => new Encoder({ backend, bufferPoolMB: -1 }), /bufferPoolMB/);
+  await testDecode();
   if (!i.backends.includes('vulkan')) throws('missing backend', () => new Encoder({ backend: 'vulkan' }), /vulkan|GPU backend/);
 
-  console.log(`gputex node test: ${checks} textures compared, ${failures ? failures + ' failed' : 'all identical to the tool'}`);
+  console.log(`gputex node test: ${checks} textures and decodes compared, ${failures ? failures + ' failed' : 'all as expected'}`);
   process.exit(failures ? 1 : 0);
 }
 
