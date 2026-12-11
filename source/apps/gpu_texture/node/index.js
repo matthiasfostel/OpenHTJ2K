@@ -23,4 +23,8 @@ function loadAddon() {
 }
 
 const addon = loadAddon();
-module.exports = { Encoder: addon.Encoder, info: () => addon.info() };
+module.exports = {
+  Encoder: addon.Encoder,
+  info: () => addon.info(),
+  decode: (codestream, options) => addon.decode(codestream, options),
+};
