@@ -476,7 +476,7 @@ void decode_execute(napi_env, void *data) {
     std::vector<uint8_t> D;
     std::vector<bool> S;
     dec.invoke_line_based(buf, W, H, D, S);
-    job->truncated = dec.is_truncated();
+    job->truncated  = dec.is_truncated();
     const size_t nc = buf.size();
     if (nc == 0 || W.empty() || W[0] == 0 || H[0] == 0) throw std::runtime_error("no image");
     const uint32_t w = W[0], h = H[0];
@@ -493,7 +493,7 @@ void decode_execute(napi_env, void *data) {
         const uint32_t yc = std::min(hc - 1, static_cast<uint32_t>(static_cast<uint64_t>(y) * hc / h));
         for (uint32_t x = 0; x < w; ++x) {
           const uint32_t xc = std::min(wc - 1, static_cast<uint32_t>(static_cast<uint64_t>(x) * wc / w));
-          int64_t v = static_cast<int64_t>(buf[c][static_cast<size_t>(yc) * wc + xc]) + offset;
+          int64_t v         = static_cast<int64_t>(buf[c][static_cast<size_t>(yc) * wc + xc]) + offset;
           if (D[c] != 8) v = (v * 255 + maxv / 2) / maxv;
           job->pixels[(static_cast<size_t>(y) * w + x) * nc + c] =
               static_cast<uint8_t>(std::min<int64_t>(255, std::max<int64_t>(0, v)));
@@ -580,7 +580,8 @@ napi_value decode(napi_env env, napi_callback_info info) {
   job->threads = threads;
   napi_value name;
   napi_create_string_utf8(env, "gputex.decode", NAPI_AUTO_LENGTH, &name);
-  NAPI_OK(napi_create_async_work(env, nullptr, name, decode_execute, decode_complete, job.get(), &job->work));
+  NAPI_OK(
+      napi_create_async_work(env, nullptr, name, decode_execute, decode_complete, job.get(), &job->work));
   if (napi_queue_async_work(env, job->work) != napi_ok) {
     napi_delete_async_work(env, job->work);
     return reject("could not queue the decode");
