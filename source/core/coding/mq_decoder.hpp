@@ -29,6 +29,9 @@
 #pragma once
 
 #include <cstdint>
+#if defined(_MSC_VER)
+  #include <intrin.h>
+#endif
 #include "open_htj2k_typedef.hpp"
 #include "utils.hpp"
 
@@ -62,6 +65,40 @@ class mq_decoder {
   uint16_t dynamic_table[2][19];
   // Byte-stream buffer
   uint8_t const *byte_buffer;
+#if !defined(CDP) && !defined(MQNAIVE)
+  // Branch-free MQ decoder: C and A are scaled so that their 16 active bits are bits 48..63
+  // of a 64-bit word.  Up to 47 bits read ahead sit under C, with a 1-bit sentinel below
+  // them that tracks how many there are.  A context holds its state index (state << 1 |
+  // MPS) in the low byte and that state's Qe in bits 48..63, so that a decision starts from
+  // the context alone and the lookup of the next state runs beside it.
+  uint64_t a64, c64;
+  uint64_t cx[19];
+  // The read position, kept apart from a64/c64/cx so that only it is passed to refill().
+  struct input {
+    const uint8_t *seg;
+    uint32_t pos, len, marker;
+  };
+  input in;
+  static uint64_t refill(uint64_t c, input &in);
+  // Takes up to n decisions in context `label` at once where each is certain to be the
+  // MPS (0) with no renormalisation: C >= k*Qe and A - k*Qe >= 0x8000.
+  // Returns how many it took.
+  inline uint32_t skip_zeros(uint8_t label, uint32_t n) {
+    const uint64_t was = cx[label];
+    if (was & 1) return 0;
+    const uint32_t qe    = static_cast<uint32_t>(was >> 48);
+    const uint32_t ah    = static_cast<uint32_t>(a64 >> 48);
+    const uint32_t above = ah > 0x8000 ? ah - 0x8000 : 0;
+    const uint32_t ch    = static_cast<uint32_t>(c64 >> 48);
+    const uint32_t room  = ch < above ? ch : above;
+    uint32_t k           = room / qe;
+    if (k > n) k = n;
+    const uint64_t taken = static_cast<uint64_t>(k * qe) << 48;
+    a64 -= taken;
+    c64 -= taken;
+    return k;
+  }
+#endif
   explicit mq_decoder(const uint8_t *buf);
   void fill_LSBs();
   void init(uint32_t buf_pos, uint32_t segment_length, bool is_bypass);
@@ -133,44 +170,65 @@ inline void mq_decoder::fill_LSBs() {
 }
 
 #if !defined(CDP) && !defined(MQNAIVE)
-/**
- * @brief MQ Decode Procedure (from JPEG 2000 book P.646 - 647)
- * @param[in] label context label
- * @return uint8_t output-symbol
- */
-inline uint8_t mq_decoder::decode(uint8_t label) {
-  int32_t x;
-  uint16_t Sigma_k         = dynamic_table[0][label];
-  uint32_t val             = static_table[Sigma_k];
-  const uint16_t Sigma_mps = (val >> 24) & 0x3F;                // static_table[0][Sigma_k];
-  const uint16_t Sigma_lps = (val >> 16) & 0x3F;                // static_table[1][Sigma_k];
-  const uint16_t Xs        = static_cast<uint16_t>(val >> 31);  // static_table[2][Sigma_k];
-  // = p_bar (from the static table) << 8
-  const int32_t p_shifted = (int32_t)((val & 0xFFFF) << 8);
-  uint16_t sk             = dynamic_table[1][label];
-
-  x = sk;  // set to MPS for now, since this is most likely
-  A = A - p_shifted;
-  if (C >= static_cast<uint32_t>(p_shifted)) {  // C_active >= p_bar: upper sub-interval selected
-    C -= static_cast<uint32_t>(p_shifted);      // C_active -= p_bar (C_active is C & 0xFFFF00)
-    if (A < Areg_min) {  // need renormalization and perhaps conditional exchange
-      int32_t is_lps = (A < p_shifted) ? 1 : 0;
-      x              = sk ^ is_lps;
-      sk             = sk ^ (Xs & static_cast<uint16_t>(-is_lps));
-      Sigma_k        = is_lps ? Sigma_lps : Sigma_mps;
-      renormalize();
-    }
-  } else {  // lower sub-interval selected; renormalization is inevitable
-    int32_t is_lps = (A >= p_shifted) ? 1 : 0;
-    x              = sk ^ is_lps;
-    sk             = sk ^ (Xs & static_cast<uint16_t>(-is_lps));
-    Sigma_k        = is_lps ? Sigma_lps : Sigma_mps;
-    A              = p_shifted;
-    renormalize();
+namespace mq_fast {
+static constexpr uint64_t QE = 0xFFFFull << 48;
+// a is never 0 here (it holds at least Qe << 48)
+static inline int clz64(uint64_t a) {
+  #if defined(_MSC_VER)
+  unsigned long i;
+  _BitScanReverse64(&i, a);
+  return 63 - static_cast<int>(i);
+  #else
+  return __builtin_clzll(a);
+  #endif
+}
+static inline int ctz64(uint64_t c) {
+  #if defined(_MSC_VER)
+  unsigned long i;
+  _BitScanForward64(&i, c);
+  return static_cast<int>(i);
+  #else
+  return __builtin_ctzll(c);
+  #endif
+}
+constexpr uint64_t cx_of(uint32_t idx) {
+  return (static_cast<uint64_t>(static_table[idx >> 1] & 0xFFFF) << 48) | idx;
+}
+struct next_table {
+  uint64_t t[128][2];
+};
+constexpr next_table make_next() {
+  next_table n{};
+  for (uint32_t i = 0; i < 94; ++i) {
+    const uint32_t val  = static_table[i >> 1];
+    const uint32_t m    = i & 1;
+    const uint32_t nmps = ((val >> 24) & 0x3F) << 1 | m;
+    const uint32_t nlps = ((val >> 16) & 0x3F) << 1 | (m ^ (val >> 31));
+    n.t[i][0]           = cx_of(nmps);
+    n.t[i][1]           = cx_of(nlps);
   }
-  dynamic_table[0][label] = Sigma_k;
-  dynamic_table[1][label] = sk;
-  return static_cast<uint8_t>(x);
+  return n;
+}
+static constexpr next_table NEXT = make_next();
+}  // namespace mq_fast
+
+inline uint8_t mq_decoder::decode(uint8_t label) {
+  using namespace mq_fast;
+  const uint64_t was = cx[label];
+  const uint64_t qe  = was & QE;
+  const uint64_t *nx = NEXT.t[was & 0x7F];
+  const uint64_t a0  = a64 - qe;
+  const bool lower   = c64 < qe;
+  const uint64_t c   = lower ? c64 : c64 - qe;
+  const uint64_t a   = lower ? qe : a0;
+  const bool lps     = lower == (a0 >= qe);
+  const int n        = mq_fast::clz64(a);
+  const uint64_t mps = n != 0 ? nx[0] : was;
+  cx[label]          = lps ? nx[1] : mps;
+  a64                = a << n;
+  c64                = c << n;
+  if (static_cast<uint32_t>(c64) == 0) c64 = refill(c64, in);
+  return static_cast<uint8_t>((was & 1) ^ static_cast<uint64_t>(lps));
 }
 #endif
 

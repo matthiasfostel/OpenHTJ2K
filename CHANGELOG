@@ -12,6 +12,15 @@
   streams among them.
 
 ## Performance
+- Decoder: Part 1 (EBCOT) code-blocks decode faster. The MQ decoder makes each
+  decision without a branch on the symbol or on renormalisation, reads up to
+  six bytes ahead, and keeps each context's Qe beside its state; the cleanup
+  pass takes the run-length decisions of a run of empty columns that are
+  certain to be 0 in one step. With one thread on a 4-core Xeon (AVX-512) VM,
+  Part 1 decodes of 512 to 2048 px textures take 6% less time for 9/7 lossy
+  codestreams at about 0.2 bpp and 12% less for 5/3 lossless ones; a 1024 x
+  1024 white-noise lossless image decodes in 375 ms instead of 430 ms. Decoded
+  output is identical.
 - Encoder: encodes with many threads are faster. The streaming encoder
   (`invoke_line_based_stream()`, which `open_htj2k_enc` uses) handed its
   code-blocks to the thread pool one at a time, from the thread that runs the

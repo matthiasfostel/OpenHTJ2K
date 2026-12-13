@@ -233,6 +233,18 @@ EBCOT_PASS_NOINLINE void decode_cleanup(j2k_codeblock *block, uint8_t p, int32_t
         uint32_t r   = 0;  // first row still to code
         if ((w & run_mask) == 0) {
           // Run mode: all four samples are insignificant with insignificant neighbours.
+          // The run-length decisions of a run of such columns that are certain to be 0
+          // with no renormalisation are taken together.
+          uint32_t run = 1;
+          while (run < 16 && x + run < st.width && (wp[run] & run_mask) == 0) ++run;
+          if (run > 1) {
+            const uint32_t k = mq.skip_zeros(label_run, run);
+            if (k) {
+              x += k - 1;
+              wp += k - 1;
+              continue;
+            }
+          }
           if (mq.decode(label_run) == 0) continue;  // all four stay insignificant; no π is set
           r = static_cast<uint32_t>(mq.decode(label_uni)) << 1;
           r |= mq.decode(label_uni);
