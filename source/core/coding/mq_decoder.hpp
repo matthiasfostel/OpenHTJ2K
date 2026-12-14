@@ -35,6 +35,14 @@
 #include "open_htj2k_typedef.hpp"
 #include "utils.hpp"
 
+// Keeps a symbol out of the shared library's interface so that calls to it inside the
+// library are direct rather than through the PLT.
+#if defined(__GNUC__) && !defined(_WIN32)
+  #define OPENHTJ2K_INTERNAL __attribute__((visibility("hidden")))
+#else
+  #define OPENHTJ2K_INTERNAL
+#endif
+
 namespace open_htj2k {
 
 // #define MQNAIVE
@@ -73,13 +81,14 @@ class mq_decoder {
   // the context alone and the lookup of the next state runs beside it.
   uint64_t a64, c64;
   uint64_t cx[19];
-  // The read position, kept apart from a64/c64/cx so that only it is passed to refill().
+  // The read position, kept outside the decoder (decode_passes() owns it) so that refill()
+  // takes no address within the decoder and a pass's copy of a64/c64/cx can live in registers.
   struct input {
     const uint8_t *seg;
     uint32_t pos, len, marker;
   };
-  input in;
-  static uint64_t refill(uint64_t c, input &in);
+  input *in;
+  OPENHTJ2K_INTERNAL static uint64_t refill(uint64_t c, input &in);
   // Takes up to n decisions in context `label` at once where each is certain to be the
   // MPS (0) with no renormalisation: C >= k*Qe and A - k*Qe >= 0x8000.
   // Returns how many it took.
@@ -235,7 +244,7 @@ inline uint8_t mq_decoder::decode(uint8_t label) {
   cx[label]          = lps ? nx[1] : mps;
   a64                = a << n;
   c64                = c << n;
-  if (static_cast<uint32_t>(c64) == 0) c64 = refill(c64, in);
+  if (static_cast<uint32_t>(c64) == 0) c64 = refill(c64, *in);
   return static_cast<uint8_t>((was & 1) ^ static_cast<uint64_t>(lps));
 }
 #endif
