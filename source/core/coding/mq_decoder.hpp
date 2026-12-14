@@ -69,6 +69,10 @@ class mq_decoder {
   void renormalize_once();
   void renormalize();
   uint8_t decode(uint8_t label);
+#if !defined(CDP) && !defined(MQNAIVE)
+  bool can_skip_two(uint8_t label) const;
+  uint32_t skip_zeros(uint8_t label, uint32_t n);
+#endif
   uint8_t get_raw_symbol();
   void finish();
 };
@@ -171,6 +175,36 @@ inline uint8_t mq_decoder::decode(uint8_t label) {
   dynamic_table[0][label] = Sigma_k;
   dynamic_table[1][label] = sk;
   return static_cast<uint8_t>(x);
+}
+#endif
+
+#if !defined(CDP) && !defined(MQNAIVE)
+// Whether the next two decisions in context `label` are certain to be the MPS 0 with no
+// renormalisation, the least for which skip_zeros() saves work.
+inline bool mq_decoder::can_skip_two(uint8_t label) const {
+  if (dynamic_table[1][label] != 0) return false;
+  const auto p2 = static_cast<uint32_t>((static_table[dynamic_table[0][label]] & 0xFFFF) << 9);
+  return C >= p2 && A >= Areg_min + static_cast<int32_t>(p2);
+}
+
+/**
+ * @brief Takes up to n decisions in context `label` at once, where each is certain to be the
+ * MPS 0 with no renormalisation.  Such a decision takes the upper sub-interval: it subtracts
+ * p_bar from A and from C and leaves the context's state as it is.  The next k decisions are
+ * all of that kind exactly when C >= k * p_bar and A - k * p_bar >= Areg_min.
+ * @return the number of decisions taken (0 when the context's MPS is 1)
+ */
+inline uint32_t mq_decoder::skip_zeros(uint8_t label, uint32_t n) {
+  if (dynamic_table[1][label] != 0) return 0;
+  const auto p         = static_cast<uint32_t>((static_table[dynamic_table[0][label]] & 0xFFFF) << 8);
+  const auto a         = static_cast<uint32_t>(A);
+  const uint32_t above = a > static_cast<uint32_t>(Areg_min) ? a - static_cast<uint32_t>(Areg_min) : 0;
+  const uint32_t room  = C < above ? C : above;
+  uint32_t k           = room / p;
+  if (k > n) k = n;
+  A -= static_cast<int32_t>(k * p);
+  C -= k * p;
+  return k;
 }
 #endif
 
