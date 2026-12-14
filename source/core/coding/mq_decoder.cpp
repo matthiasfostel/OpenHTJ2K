@@ -47,13 +47,13 @@ void mq_decoder::init(uint32_t buf_pos, uint32_t segment_length, bool is_bypass)
     t = 0;
   } else {
 #if !defined(CDP) && !defined(MQNAIVE)
-    in.seg           = byte_buffer + buf_pos;
-    in.len           = segment_length;
-    in.pos           = 1;
-    in.marker        = 0;
+    in->seg          = byte_buffer + buf_pos;
+    in->len          = segment_length;
+    in->pos          = 1;
+    in->marker       = 0;
     a64              = 1ull << 63;
-    const uint8_t b0 = segment_length ? in.seg[0] : 0xFF;
-    c64              = refill((static_cast<uint64_t>(b0) << 48 | 1ull << 47) << 7, in);
+    const uint8_t b0 = segment_length ? in->seg[0] : 0xFF;
+    c64              = refill((static_cast<uint64_t>(b0) << 48 | 1ull << 47) << 7, *in);
     return;
 #endif
     A = Areg_min;
