@@ -83,6 +83,14 @@ class mq_decoder {
   // Takes up to n decisions in context `label` at once where each is certain to be the
   // MPS (0) with no renormalisation: C >= k*Qe and A - k*Qe >= 0x8000.
   // Returns how many it took.
+  // Whether the next two decisions in context `label` are certain to be the MPS 0 with no
+  // renormalisation, the least for which skip_zeros() saves work.
+  inline bool can_skip_two(uint8_t label) const {
+    const uint64_t was = cx[label];
+    const uint64_t p2  = (was & (uint64_t{0xFFFF} << 48)) << 1;  // 2 Qe: no Qe reaches 0x8000
+    // A is at least 0x8000 between decisions, so A - 0x8000 does not wrap.
+    return (was & 1) == 0 && c64 >= p2 && a64 - (uint64_t{1} << 63) >= p2;
+  }
   inline uint32_t skip_zeros(uint8_t label, uint32_t n) {
     const uint64_t was = cx[label];
     if (was & 1) return 0;
