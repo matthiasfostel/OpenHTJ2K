@@ -236,7 +236,8 @@ EBCOT_PASS_NOINLINE void decode_cleanup(j2k_codeblock *block, uint8_t p, int32_t
           // The run-length decisions of a run of such columns that are certain to be 0
           // with no renormalisation are taken together.
           uint32_t run = 1;
-          while (run < 16 && x + run < st.width && (wp[run] & run_mask) == 0) ++run;
+          if (mq.can_skip_two(label_run))
+            while (run < 16 && x + run < st.width && (wp[run] & run_mask) == 0) ++run;
           if (run > 1) {
             const uint32_t k = mq.skip_zeros(label_run, run);
             if (k) {
