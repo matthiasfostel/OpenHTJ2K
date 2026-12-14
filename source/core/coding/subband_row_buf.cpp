@@ -182,6 +182,7 @@ void j2k_subband_row_buf::init(j2k_resolution *resolution, uint8_t b_idx, int32_
   ring_y0   = -1;
   clear_col_window();
   win_zeroed = false;
+  forget_known_zeros();
 
 #ifdef OPENHTJ2K_THREAD
   prefetch_buf    = nullptr;
@@ -271,6 +272,7 @@ void j2k_subband_row_buf::drain_prefetch() {
 }
 
 void j2k_subband_row_buf::free_resources() {
+  forget_known_zeros();
 #ifdef OPENHTJ2K_THREAD
   // Drain any in-flight tasks before touching the scratch buffers.
   drain_prefetch();
@@ -352,11 +354,44 @@ static uint32_t first_precinct_for_rows(j2k_resolution *res, uint8_t band_idx, i
 // their samples into target_buf (ring/prefetch mode) or directly into
 // block->band_buf (non-ring mode, target_buf == nullptr).
 
+bool j2k_subband_row_buf::strip_has_data(int32_t y0, int32_t y1) {
+  const uint32_t np = res->npw * res->nph;
+  for (uint32_t p = (np != 0) ? first_precinct_for_rows(res, band_idx, y0) : 0; p < np; ++p) {
+    j2k_precinct_subband *cpb = res->access_precinct(p)->access_pband(band_idx);
+    const auto cpb_y0         = static_cast<int32_t>(cpb->get_pos0().y);
+    const auto cpb_y1         = static_cast<int32_t>(cpb->get_pos1().y);
+    if (cpb_y0 >= y1) break;  // and so do the rest
+    const uint32_t ncx = cpb->num_codeblock_x;
+    const uint32_t ncy = cpb->num_codeblock_y;
+    if (ncx == 0 || ncy == 0 || cpb_y1 <= y0 || !cpb->is_built()) continue;
+    for (uint32_t i = 0; i < ncx * ncy; ++i) {
+      j2k_codeblock *block = cpb->access_codeblock(i);
+      if (static_cast<int32_t>(block->get_pos1().y) <= y0
+          || static_cast<int32_t>(block->get_pos0().y) >= y1)
+        continue;
+      if (block->num_passes && block->get_compressed_data() != nullptr) return true;
+    }
+  }
+  return false;
+}
+
 void j2k_subband_row_buf::decode_strip_core(sprec_t *target_buf, int32_t y0, int32_t y1) {
   const uint32_t np = res->npw * res->nph;
   // Precompute constant used to offset into ring/prefetch buffer.
   const int32_t sb_x0 = static_cast<int32_t>(sb->get_pos0().x);
   const auto stride   = static_cast<ptrdiff_t>(sb->stride);
+
+  // A strip without data leaves a ring buffer that already holds zeros as it is.  Without
+  // a column window the code below zeroes every sample of such a strip, so the buffer then
+  // holds zeros; a strip with data does not.
+  if (ring_mode && target_buf) {
+    if (win_x0 == INT32_MIN && win_x1 == INT32_MAX && !strip_has_data(y0, y1)) {
+      if (known_zero_rows(target_buf) >= y1 - y0) return;
+      set_known_zero(target_buf, y1 - y0);
+    } else {
+      set_known_zero(target_buf, 0);
+    }
+  }
 
 #ifdef OPENHTJ2K_THREAD
   {
@@ -719,6 +754,7 @@ void j2k_subband_row_buf::trigger_prefetch(int32_t next_y0) {
 
   prefetch_y0 = next_y0;
   prefetch_y1 = std::min((next_y0 / cb_h + 1) * cb_h, sb_y1);  // one code-block grid row (decode_strip)
+  set_known_zero(prefetch_buf, 0);                             // the tasks below write it
 
   const int32_t sb_y0     = static_cast<int32_t>(sb->get_pos0().y);
   const int32_t strip_idx = next_y0 / cb_h - sb_y0 / cb_h;

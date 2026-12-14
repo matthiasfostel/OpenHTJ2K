@@ -74,9 +74,9 @@ struct j2k_subband_row_buf {
 
   // Column window of a windowed decode (set_col_window), in subband columns: code-blocks
   // that lie wholly outside [win_x0, win_x1) are not decoded.  Default: no window.
-  int32_t win_x0   = INT32_MIN;
-  int32_t win_x1   = INT32_MAX;
-  bool win_zeroed  = false;  // ring and prefetch buffers zeroed for a window (once)
+  int32_t win_x0  = INT32_MIN;
+  int32_t win_x1  = INT32_MAX;
+  bool win_zeroed = false;  // ring and prefetch buffers zeroed for a window (once)
 
   // Scratch buffers reused across codeblocks (serial decode; one block at a time).
   int32_t *cb_sample_buf;
@@ -209,6 +209,42 @@ struct j2k_subband_row_buf {
   // (when ring_mode && target_buf != nullptr); otherwise leaves block->band_buf
   // pointing into sb->i_samples (non-ring / bypass path).
   void decode_strip_core(sprec_t *target_buf, int32_t y0, int32_t y1);
+
+  // Whether any code-block whose rows meet [y0, y1) has coded data.  A strip without any
+  // decodes to zeros: every sample is zeroed, as an empty code-block's or an unbuilt
+  // precinct-subband's.
+  bool strip_has_data(int32_t y0, int32_t y1);
+
+  // Ring buffers (ring_buf, prefetch_buf: they swap) known to hold zeros in their first
+  // zero_rows[i] rows across the subband's width, so that a strip without data can leave
+  // such a buffer as it is instead of zeroing it again.  At SL rates whole subbands of the
+  // finer resolutions get no data, and zeroing them was 10% of a decode.
+  const sprec_t *zero_buf[2] = {nullptr, nullptr};
+  int32_t zero_rows[2]       = {0, 0};
+  int32_t known_zero_rows(const sprec_t *b) const {
+    for (int i = 0; i < 2; ++i)
+      if (zero_buf[i] == b) return zero_rows[i];
+    return 0;
+  }
+  // rows = 0: b no longer holds known zeros.
+  void set_known_zero(const sprec_t *b, int32_t rows) {
+    for (int i = 0; i < 2; ++i)
+      if (zero_buf[i] == b) {
+        if (rows)
+          zero_rows[i] = rows;
+        else
+          zero_buf[i] = nullptr;
+        return;
+      }
+    if (!rows) return;
+    const int i  = zero_buf[0] == nullptr ? 0 : 1;
+    zero_buf[i]  = b;
+    zero_rows[i] = rows;
+  }
+  void forget_known_zeros() {
+    zero_buf[0] = zero_buf[1] = nullptr;
+    zero_rows[0] = zero_rows[1] = 0;
+  }
 
   // Decode-on-demand wrapper: computes strip bounds, zeros ring_buf, calls core,
   // and (when OPENHTJ2K_THREAD) triggers a prefetch for the next strip.
