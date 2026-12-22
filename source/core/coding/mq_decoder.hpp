@@ -212,7 +212,8 @@ constexpr uint64_t cx_of(uint32_t idx) {
   return (static_cast<uint64_t>(static_table[idx >> 1] & 0xFFFF) << 48) | idx;
 }
 struct next_table {
-  uint64_t t[128][2];
+  // By state index, what the context becomes: itself, NMPS or NLPS.
+  uint64_t t[128][4];
 };
 constexpr next_table make_next() {
   next_table n{};
@@ -221,8 +222,9 @@ constexpr next_table make_next() {
     const uint32_t m    = i & 1;
     const uint32_t nmps = ((val >> 24) & 0x3F) << 1 | m;
     const uint32_t nlps = ((val >> 16) & 0x3F) << 1 | (m ^ (val >> 31));
-    n.t[i][0]           = cx_of(nmps);
-    n.t[i][1]           = cx_of(nlps);
+    n.t[i][0]           = cx_of(i);
+    n.t[i][1]           = cx_of(nmps);
+    n.t[i][2]           = cx_of(nlps);
   }
   return n;
 }
@@ -236,12 +238,16 @@ inline uint8_t mq_decoder::decode(uint8_t label) {
   const uint64_t *nx = NEXT.t[was & 0x7F];
   const uint64_t a0  = a64 - qe;
   const bool lower   = c64 < qe;
-  const uint64_t c   = lower ? c64 : c64 - qe;
-  const uint64_t a   = lower ? qe : a0;
+  // The choices below are made with masks and an index: in busy blocks they are hard to
+  // predict, and GCC compiles conditional expressions here to branches.
+  const uint64_t low = uint64_t{0} - static_cast<uint64_t>(lower);
+  const uint64_t c   = c64 - (qe & ~low);
+  const uint64_t a   = a0 ^ ((a0 ^ qe) & low);
   const bool lps     = lower == (a0 >= qe);
   const int n        = mq_fast::clz64(a);
-  const uint64_t mps = n != 0 ? nx[0] : was;
-  cx[label]          = lps ? nx[1] : mps;
+  // An LPS always renormalises, so the two conditions add up to an index: 0 for an MPS that
+  // does not renormalise, 1 for one that does, 2 for an LPS.
+  cx[label]          = nx[((a >> 63) ^ 1) + static_cast<uint64_t>(lps)];
   a64                = a << n;
   c64                = c << n;
   if (static_cast<uint32_t>(c64) == 0) c64 = refill(c64, *in);
