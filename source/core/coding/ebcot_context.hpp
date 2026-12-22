@@ -92,13 +92,9 @@ inline uint32_t sign_context_index(uint32_t w, uint32_t wl, uint32_t wr, uint32_
   return idx;
 }
 
-// Stripe row i of the column at wp became significant with sign `sign` (0 or 1).
-// Updates the neighbouring words only; the caller keeps the column's own word in a
-// register and adds sigma_bit(i) and, for a negative sample, chi_bit(i) to it.
-inline void broadcast_significance(uint32_t *wp, size_t stride, uint32_t i, uint32_t sign) {
-  const uint32_t r = 3 * (i + 1);
-  wp[-1] |= 1u << (r + 2);  // the right neighbour of the column to the left
-  wp[1] |= 1u << r;         // the left neighbour of the column to the right
+// The part of broadcast_significance() that reaches the stripes above and below: a first row
+// is the row below the stripe above, a last row the row above the stripe below.
+inline void broadcast_to_stripes(uint32_t *wp, size_t stride, uint32_t i, uint32_t sign) {
   if (i == 0) {             // the row below the stripe above
     uint32_t *up = wp - stride;
     up[-1] |= 1u << 17;
@@ -110,6 +106,16 @@ inline void broadcast_significance(uint32_t *wp, size_t stride, uint32_t i, uint
     down[0] |= (1u << 1) | (sign << 18);
     down[1] |= 1u << 0;
   }
+}
+
+// Stripe row i of the column at wp became significant with sign `sign` (0 or 1).
+// Updates the neighbouring words only; the caller keeps the column's own word in a
+// register and adds sigma_bit(i) and, for a negative sample, chi_bit(i) to it.
+inline void broadcast_significance(uint32_t *wp, size_t stride, uint32_t i, uint32_t sign) {
+  const uint32_t r = 3 * (i + 1);
+  wp[-1] |= 1u << (r + 2);  // the right neighbour of the column to the left
+  wp[1] |= 1u << r;         // the left neighbour of the column to the right
+  broadcast_to_stripes(wp, stride, i, sign);
 }
 
 }  // namespace ebcot

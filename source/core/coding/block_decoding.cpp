@@ -134,13 +134,45 @@ EBCOT_FORCE_INLINE void magref_sample(mq_decoder &mq, const pass_setup &st, uint
   w |= ebcot::sigma_bar_bit(i);
 }
 
+// A stripe column and the words either side of it, held in registers while the cleanup pass
+// codes the column.
+struct column_words {
+  uint32_t own;
+  uint32_t window;  // own without the signs decoded in this column, for the zero coding contexts
+  uint32_t left;
+  uint32_t right;
+  explicit column_words(const uint32_t *wp) : own(wp[0]), window(wp[0]), left(wp[-1]), right(wp[1]) {}
+  // Ends the bit-plane for the column: its π bits are cleared.
+  void store(uint32_t *wp) const {
+    if (window != wp[0]) {  // some sample became significant
+      wp[-1] = left;
+      wp[1]  = right;
+    }
+    wp[0] = own & ~ebcot::PI_ALL;
+  }
+};
+
+// decode_new_significance() for a column held in registers.
+EBCOT_FORCE_INLINE void cleanup_new_significance(mq_decoder &mq, const pass_setup &st, uint32_t *wp,
+                                                 column_words &c, int32_t *col, uint32_t i,
+                                                 int32_t one_half) {
+  const uint32_t idx  = ebcot::sign_context_index(c.own, c.left, c.right, i, st.causal);
+  const uint32_t sign = (mq.decode(sign_LUT[0][idx]) ^ sign_LUT[1][idx]) & 1u;
+  col[i * st.sample_stride] |= one_half | static_cast<int32_t>(sign << 31);
+  c.own |= ebcot::sigma_bit(i) | (sign << (3 * i + 19));
+  c.window |= ebcot::sigma_bit(i);
+  c.left |= ebcot::sigma_bit(i) << 1;
+  c.right |= ebcot::sigma_bit(i) >> 1;
+  ebcot::broadcast_to_stripes(wp, st.ctx_stride, i, sign);
+}
+
 // One sample of the cleanup pass: coded if neither significant nor coded by this
 // bit-plane's significance propagation pass.
-EBCOT_FORCE_INLINE void cleanup_sample(mq_decoder &mq, const pass_setup &st, uint32_t *wp, uint32_t &w,
+EBCOT_FORCE_INLINE void cleanup_sample(mq_decoder &mq, const pass_setup &st, uint32_t *wp, column_words &c,
                                        int32_t *col, uint32_t i, int32_t one_half) {
-  if (w & (ebcot::sigma_bit(i) | ebcot::pi_bit(i))) return;
-  if (mq.decode(st.sig_lut[ebcot::sigma_neighbourhood(w, i, st.causal)]))
-    decode_new_significance<false>(mq, st, wp, w, col, i, one_half, st.causal);
+  if (c.window & (ebcot::sigma_bit(i) | ebcot::pi_bit(i))) return;
+  if (mq.decode(st.sig_lut[ebcot::sigma_neighbourhood(c.window, i, st.causal)]))
+    cleanup_new_significance(mq, st, wp, c, col, i, one_half);
 }
 
 // Each pass walks the stripes; a full stripe (4 rows) is unrolled so that every
@@ -237,10 +269,10 @@ EBCOT_PASS_NOINLINE void decode_cleanup(j2k_codeblock *block, uint8_t p, int32_t
     int32_t *sp  = st.samples + y0 * st.sample_stride;
     if (st.height - y0 >= 4) {
       for (uint32_t x = 0; x < st.width; ++x, ++wp) {
-        uint32_t w   = *wp;
         int32_t *col = sp + x;
         uint32_t r   = 0;  // first row still to code
-        if ((w & run_mask) == 0) {
+        column_words c(wp);
+        if ((c.own & run_mask) == 0) {
           // Run mode: all four samples are insignificant with insignificant neighbours.
           // The run-length decisions of a run of such columns that are certain to be 0
           // with no renormalisation are taken together.
@@ -260,22 +292,22 @@ EBCOT_PASS_NOINLINE void decode_cleanup(j2k_codeblock *block, uint8_t p, int32_t
           if (mq.decode(label_run) == 0) continue;  // all four stay insignificant; no π is set
           r = static_cast<uint32_t>(mq.decode(label_uni)) << 1;
           r |= mq.decode(label_uni);
-          decode_new_significance<false>(mq, st, wp, w, col, r, one_half, st.causal);
+          cleanup_new_significance(mq, st, wp, c, col, r, one_half);
           ++r;
         }
-        if (r == 0) cleanup_sample(mq, st, wp, w, col, 0, one_half);
-        if (r <= 1) cleanup_sample(mq, st, wp, w, col, 1, one_half);
-        if (r <= 2) cleanup_sample(mq, st, wp, w, col, 2, one_half);
-        if (r <= 3) cleanup_sample(mq, st, wp, w, col, 3, one_half);
-        *wp = w & ~ebcot::PI_ALL;
+        if (r == 0) cleanup_sample(mq, st, wp, c, col, 0, one_half);
+        if (r <= 1) cleanup_sample(mq, st, wp, c, col, 1, one_half);
+        if (r <= 2) cleanup_sample(mq, st, wp, c, col, 2, one_half);
+        if (r <= 3) cleanup_sample(mq, st, wp, c, col, 3, one_half);
+        c.store(wp);
       }
     } else {
       const uint32_t rows = st.height - y0;
       for (uint32_t x = 0; x < st.width; ++x, ++wp) {
-        uint32_t w   = *wp;
+        column_words c(wp);
         int32_t *col = sp + x;
-        for (uint32_t i = 0; i < rows; ++i) cleanup_sample(mq, st, wp, w, col, i, one_half);
-        *wp = w & ~ebcot::PI_ALL;
+        for (uint32_t i = 0; i < rows; ++i) cleanup_sample(mq, st, wp, c, col, i, one_half);
+        c.store(wp);
       }
     }
   }
