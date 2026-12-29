@@ -206,6 +206,8 @@ namespace mq_fast {
 typedef mq_decoder::word word;
 static constexpr int TOP = mq_decoder::TOP;
 static constexpr word QE = word{0xFFFF} << TOP;
+// Up to this Qe, that of states 4 and 33, decode() takes the common case with a branch.
+static constexpr word SMALL_QE = word{0x0521} << TOP;
 // a is never 0 here (it holds at least Qe << TOP)
 static inline int clz(word a) {
   #if defined(_MSC_VER)
@@ -271,6 +273,14 @@ inline uint8_t mq_decoder::decode(uint8_t label) {
   const word *nx   = NEXT[was & 0x7F];
   const word a0    = a_reg - qe;
   const bool lower = c_reg < qe;
+  // Contexts with a small Qe hardly ever decode anything but an MPS without renormalisation,
+  // so a branch on it is predicted well, and the next decision need not wait for this one's
+  // masks, shift and lookup.  In very regular images most decisions are of this kind.
+  if ((qe <= SMALL_QE) & !lower & ((a0 >> (TOP + 15)) != 0)) {
+    a_reg = a0;
+    c_reg -= qe;
+    return static_cast<uint8_t>(was & 1);
+  }
   // The choices below are made with masks and an index: in busy blocks they are hard to
   // predict, and GCC compiles conditional expressions here to branches.
   const word low = word{0} - static_cast<word>(lower);
