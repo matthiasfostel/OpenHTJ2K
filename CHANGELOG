@@ -1,3 +1,11 @@
+# [Unreleased]
+
+## Performance
+- Decoder: Part 1 code-blocks of very regular images (stripes, checkerboards,
+  smooth gradients) decode faster: the MQ decoder takes the decisions that are
+  easy to predict with a branch. Photos, textures and graphics can take up to
+  7% longer. Decoded output is unchanged.
+
 # [0.33.0] - 2026-12-31
 
 Faster Part 1 decoding, and reordering without a change of format. The MQ
